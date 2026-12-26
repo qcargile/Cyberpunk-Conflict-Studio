@@ -147,6 +147,20 @@ public sealed class ArchiveXlManifestAnalyzerTests
     }
 
     [TestMethod]
+    public void DuplicateResourceFallbackRejectsMultipleDocumentsWithoutLosingOtherManifests()
+    {
+        ArchiveXlSource repeated = new("Vehicle", "vehicle.xl", "resource:\n  link:\n    base\\shared.mi:\n      - vehicle\\body.mi\n    base\\shared.mi:\n      - vehicle\\mirror.mi\n---\njournal:\n  - example.journal\n");
+        ArchiveXlSource healthy = new("Radio", "radio.xl", "journal:\n  - radio.journal\n");
+
+        var result = ArchiveXlManifestAnalyzer.AnalyzeDetailed([repeated, healthy]);
+
+        Assert.AreEqual("Vehicle", result.Failures.Single().Provider);
+        Assert.AreEqual(ArchiveXlFailureKind.Malformed, result.Failures.Single().Kind);
+        Assert.AreEqual("Radio", result.Operations.Single().Provider);
+        Assert.AreEqual("radio.journal", result.Operations.Single().Target);
+    }
+
+    [TestMethod]
     public void DuplicateResourceFallbackReportsUnsupportedSiblingOperations()
     {
         ArchiveXlSource source = new("Vehicle", "vehicle.xl", "resource:\n  link:\n    base\\shared.mi:\n      - vehicle\\body.mi\n    base\\shared.mi:\n      - vehicle\\mirror.mi\n  transform:\n    base\\other.mi: vehicle\\other.mi\n");

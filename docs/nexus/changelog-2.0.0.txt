@@ -10,6 +10,7 @@ Clarified which archive list is active, where changes will be saved and when MO2
 Added previews for creating a custom order, returning to the default and restoring an inherited order
 Fixed misleading winner information when an archive list is incomplete or several mods share the same file
 Fixed Vortex scans rejecting valid profile information
+Fixed a malformed ArchiveXL file stopping the entire scan
 Separated Vortex profiles that older versions could mix up and kept their old records on disk
 Improved recovery after a failed refresh and protected newer edits when restoring an order
 Added checks for RedScript wrappers that skip or repeat a call or change the same return value

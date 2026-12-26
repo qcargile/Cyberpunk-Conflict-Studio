@@ -354,7 +354,7 @@ public static class ArchiveXlManifestAnalyzer
         {
             YamlStream validation = [];
             validation.Load(new StringReader(string.Join('\n', sanitized)));
-            root = validation.Documents.Single().RootNode as YamlMappingNode;
+            root = validation.Documents.Count == 1 ? validation.Documents[0].RootNode as YamlMappingNode : null;
             return root is not null;
         }
         catch (YamlException)
