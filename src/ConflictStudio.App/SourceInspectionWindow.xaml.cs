@@ -51,6 +51,17 @@ public partial class SourceInspectionWindow : Window
         _editorPreferences = editorPreferences;
         _reader = reader;
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        PreviewKeyDown += SourceShortcut;
+        SourceSearchTextBox.TextChanged += (_, _) =>
+        {
+            _searchCancellation?.Cancel();
+            _search = new([], false);
+            _matchIndex = -1;
+            PreviousMatchButton.IsEnabled = NextMatchButton.IsEnabled = false;
+            SearchStatusTextBlock.Text = string.Empty;
+        };
         SourceFontSizeComboBox.SelectedItem = SourceFontSizeComboBox.Items.Cast<ComboBoxItem>().FirstOrDefault(item => double.Parse((string)item.Tag, CultureInfo.InvariantCulture) == textSize) ?? SourceFontSizeComboBox.Items[1];
         Loaded += (_, _) => _navigationTask = LoadSourceAsync();
     }
@@ -127,6 +138,21 @@ public partial class SourceInspectionWindow : Window
     }
 
     private void FindClicked(object sender, RoutedEventArgs e) => _searchTask = FindAsync();
+    private void SourceShortcut(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            SourceSearchTextBox.Focus();
+            SourceSearchTextBox.SelectAll();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.F3 && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Shift)
+        {
+            if (_search.Matches.Length > 0) MoveMatch(Keyboard.Modifiers == ModifierKeys.Shift ? -1 : 1);
+            else _searchTask = FindAsync();
+            e.Handled = true;
+        }
+    }
     private void SearchKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter) return;

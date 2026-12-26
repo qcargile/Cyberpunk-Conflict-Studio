@@ -6,6 +6,105 @@ namespace ConflictStudio.Core.Tests;
 [TestClass]
 public sealed class Mo2ArchiveWorkspaceTests
 {
+    [TestMethod]
+    public void DesktopPinsCuratedOrderToTheProfileAndTracksEveryShadowedSource()
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        string profilePath = Mo2ProfileArchiveOrder.Resolve(fixture.Root, fixture.Profile);
+        string old = Path.Combine(Path.GetDirectoryName(profilePath)!, "archive-order", "modlist.txt");
+        string shared = Path.Combine(fixture.Root, "overwrite", "archive", "pc", "mod", "modlist.txt");
+        string game = Path.Combine(fixture.Root, "game", "archive", "pc", "mod", "modlist.txt");
+        File.AppendAllText(Path.Combine(fixture.Root, "ModOrganizer.ini"), "gamePath=game\n");
+        Directory.CreateDirectory(Path.GetDirectoryName(game)!);
+        File.WriteAllText(game, "Alpha.archive\nBeta.archive\n");
+        Mo2ArchiveProfile initial = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        var target = Mo2ArchiveWriteTargetResolver.Resolve(fixture.Root, initial.OrderEvidence);
+        Assert.AreEqual(profilePath, target.ModlistPath);
+        Assert.AreEqual(fixture.Seed, initial.OrderEvidence!.SourcePath);
+        Assert.IsNull(initial.OrderEvidence.InheritedOrder);
+        CollectionAssert.AreEqual(new[] { profilePath, old, shared }, initial.OrderEvidence.AbsentSources);
+        CollectionAssert.AreEqual(new[] { game }, initial.OrderEvidence.ShadowedSources);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(shared)!);
+        File.WriteAllText(shared, "alpha.archive\nBeta.archive\n", Encoding.UTF8);
+        Mo2ArchiveProfile sharedScan = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        Assert.AreEqual(shared, sharedScan.OrderEvidence!.SourcePath);
+        Assert.AreEqual("Alpha.archive", sharedScan.EffectiveOrder[0]);
+        Assert.AreEqual(profilePath, Mo2ArchiveWriteTargetResolver.Resolve(fixture.Root, sharedScan.OrderEvidence).ModlistPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(old)!);
+        File.WriteAllText(old, "Beta.archive\nAlpha.archive\n");
+        File.WriteAllText(profilePath, "Alpha.archive\nBeta.archive\n");
+        Mo2ArchiveProfile current = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        Assert.AreEqual(profilePath, current.OrderEvidence!.SourcePath);
+        Assert.AreEqual(old, current.OrderEvidence.InheritedOrder!.Evidence.SourcePath);
+        Assert.AreEqual("Beta.archive", current.OrderEvidence.InheritedOrder.Order[0]);
+        CollectionAssert.AreEqual(new[] { old, shared, fixture.Seed, game }, current.OrderEvidence.ShadowedSources);
+
+        File.AppendAllText(Path.Combine(fixture.Root, "ModOrganizer.ini"), "[PluginPersistance]\nChrome%20%26%20Blood%20Archives\\enabled=false\n");
+        Mo2ArchiveProfile disabled = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        Assert.AreEqual(shared, disabled.OrderEvidence!.SourcePath);
+        Assert.AreEqual(fixture.Seed, disabled.OrderEvidence.InheritedOrder!.Evidence.SourcePath);
+        CollectionAssert.AreEqual(new[] { profilePath, old }, disabled.OrderEvidence.InactiveSources);
+        Assert.AreEqual(shared, Mo2ArchiveWriteTargetResolver.Resolve(fixture.Root, disabled.OrderEvidence).ModlistPath);
+        Assert.IsNotNull(Mo2ArchiveWriteTargetResolver.Resolve(fixture.Root, initial.OrderEvidence).WriteBlockedReason);
+    }
+
+    [TestMethod]
+    public void ANewHigherPriorityDirectoryInvalidatesThePreviewEvenWithIdenticalOrderBytes()
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        Mo2ArchiveWorkspace workspace = fixture.Workspace();
+        Mo2ArchiveWorkspaceState before = workspace.Scan(fixture.Root, fixture.Profile);
+        workspace.Preview(before.Token, before.EditableOrder);
+        string higher = Path.Combine(fixture.Root, "overwrite", "archive", "pc", "mod", "modlist.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(higher)!);
+        File.WriteAllBytes(higher, File.ReadAllBytes(fixture.Seed));
+        Assert.Throws<ProfileInputChangedException>(() => workspace.Apply(before.Token, before.EditableOrder));
+        Assert.IsFalse(File.Exists(before.WriteTarget));
+        CollectionAssert.AreEqual(File.ReadAllBytes(fixture.Seed), File.ReadAllBytes(higher));
+    }
+
+    [TestMethod]
+    public void GlobalProfileAcceptsOnlyItsRecordedApplicationAndDetectsDisabledMapping()
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        string instance = Directory.CreateDirectory(Path.Combine(fixture.Root, "ModOrganizer", "Cyberpunk")).FullName;
+        string ini = Path.Combine(instance, "ModOrganizer.ini");
+        File.WriteAllText(ini, $"base_directory={fixture.Root}\n");
+        File.WriteAllText(Path.Combine(fixture.Root, "ModOrganizer.exe"), "");
+        string log = Path.Combine(Directory.CreateDirectory(Path.Combine(instance, "logs")).FullName, "mo_interface.log");
+        string target = Mo2ProfileArchiveOrder.Resolve(instance, fixture.Profile);
+        File.WriteAllText(target, "Alpha.archive\nBeta.archive\n");
+        string host = $"[time I] starting Mod Organizer version 2.5.2 revision 9c130cbf in {fixture.Root}, usvfs: 0.5.6.1\n";
+        File.WriteAllText(log, host + $"[time I] data path: {fixture.Root}\n");
+        var unknown = Mo2ArchiveProfileScanner.ScanInstance(instance, fixture.Profile);
+        Assert.AreEqual(ArchiveOrderEvidenceKind.Unresolved, unknown.OrderEvidence!.Kind);
+        Assert.IsNotNull(Mo2ArchiveWriteTargetResolver.Resolve(instance, unknown.OrderEvidence).WriteBlockedReason);
+
+        File.WriteAllText(log, host + $"[time I] data path: {instance}\n");
+        var active = Mo2ArchiveProfileScanner.ScanInstance(instance, fixture.Profile);
+        Assert.AreEqual(target, active.OrderEvidence!.SourcePath);
+        Assert.IsNull(Mo2ArchiveWriteTargetResolver.Resolve(instance, active.OrderEvidence).WriteBlockedReason);
+        File.AppendAllText(ini, "[PluginPersistance]\nPython%20Proxy\\enabled=false\n");
+        var disabled = Mo2ArchiveProfileScanner.ScanInstance(instance, fixture.Profile);
+        Assert.AreEqual(fixture.Seed, disabled.OrderEvidence!.SourcePath);
+        StringAssert.Contains(disabled.OrderEvidence.Mo2MappingNotice!, "Python Proxy");
+        Assert.IsNotNull(Mo2ArchiveWriteTargetResolver.Resolve(instance, active.OrderEvidence).WriteBlockedReason);
+    }
+
+    [TestMethod]
+    public void AnUnreadableWinningListNeverFallsThroughToTheNextProvider()
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        string order = Mo2ProfileArchiveOrder.Resolve(fixture.Root, fixture.Profile);
+        File.WriteAllText(order, "Alpha.archive\nBeta.archive\n");
+        using var locked = new FileStream(order, FileMode.Open, FileAccess.Read, FileShare.None);
+        var state = fixture.Workspace().Scan(fixture.Root, fixture.Profile);
+        Assert.AreEqual(order, state.OrderSource);
+        Assert.IsNotNull(state.WriteBlockedReason);
+        Assert.HasCount(2, state.ArchiveRows);
+    }
+
     private static readonly string[] SeedOrder = ["Beta.archive", "Alpha.archive"];
     [TestMethod]
     public void ScanSeedsTheWinningOrderWithoutCreatingAProfileOverride()
@@ -156,7 +255,7 @@ public sealed class Mo2ArchiveWorkspaceTests
     }
 
     [TestMethod]
-    public void AnUnlistedArchiveLeavesWinnerChangesUnknownRatherThanProvingZeroChanges()
+    public void ListedArchiveHasKnownPrecedenceOverAnUnlistedArchive()
     {
         using ArchiveWorkspaceFixture fixture = new();
         File.WriteAllText(fixture.Seed, "Beta.archive\n");
@@ -166,8 +265,9 @@ public sealed class Mo2ArchiveWorkspaceTests
         Mo2ArchivePreview preview = workspace.Preview(state.Token, ["Alpha.archive", "Beta.archive"]);
 
         Assert.IsTrue(preview.CanApply);
-        Assert.IsFalse(preview.WinnerChangesKnown);
-        Assert.IsEmpty(preview.WinnerDeltas);
+        Assert.IsTrue(preview.WinnerChangesKnown);
+        Assert.AreEqual("Beta.archive", preview.WinnerDeltas.Single().BeforeWinner);
+        Assert.AreEqual("Alpha.archive", preview.WinnerDeltas.Single().AfterWinner);
         Mo2ArchiveWorkspaceState saved = workspace.Apply(state.Token, ["Alpha.archive", "Beta.archive"]);
         Mo2ArchiveSelection selection = workspace.Select(saved.Token, ["Alpha.archive"]);
         Assert.AreEqual("Alpha.archive", selection.SharedResources.Single().WinnerArchive);

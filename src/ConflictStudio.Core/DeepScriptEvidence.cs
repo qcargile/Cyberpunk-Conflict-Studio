@@ -12,6 +12,8 @@ public enum RedScriptFlowKind { Wrap, Replace, Add }
 
 public enum RedScriptContinuationEvidence { Continues, EarlyReturnBeforeContinuation, Missing, NotApplicable }
 
+public enum WrapperEffect { None, NoForwarding, ConditionalForwarding, RepeatedForwarding, ChangesResult }
+
 public sealed record RedScriptFlowEvidence(
     string Provider,
     string FilePath,
@@ -24,6 +26,20 @@ public sealed record RedScriptFlowEvidence(
     string SourceHash,
     string? BodySha256 = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public WrapperEffect Effect { get; init; }
+
+    internal string WrapperDescription => Effect switch
+    {
+        WrapperEffect.NoForwarding => "never calls wrappedMethod",
+        WrapperEffect.ConditionalForwarding => "can skip wrappedMethod on a conditional path",
+        WrapperEffect.RepeatedForwarding => "calls wrappedMethod more than once",
+        WrapperEffect.ChangesResult => "modifies the value returned by wrappedMethod",
+        _ when Kind == RedScriptFlowKind.Replace => "replaces the method",
+        _ when Kind == RedScriptFlowKind.Add => "adds the method",
+        _ => "wraps the method"
+    };
+
     [System.Text.Json.Serialization.JsonIgnore]
     public string OperationId { get; init; } = string.Empty;
 
@@ -39,7 +55,6 @@ public sealed record RedScriptFlowEvidence(
 
 public static class RedScriptFlowEvidenceAnalyzer
 {
-    private static readonly Regex Annotation = new("@(?<kind>wrapMethod|replaceMethod|addMethod)\\s*\\(\\s*(?<class>[^)]+?)\\s*\\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Method = new("\\bfunc\\s+(?<method>[A-Za-z_][A-Za-z0-9_]*)\\s*\\((?<parameters>[^)]*)\\)[^{]*\\{", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Continuation = new("\\bwrappedMethod\\s*\\(", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Return = new("\\breturn\\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -52,8 +67,9 @@ public static class RedScriptFlowEvidenceAnalyzer
         {
             string code = SourceTextMask.RedScript(source.Text, true);
             string semanticCode = SourceTextMask.RedScript(source.Text, false);
-            foreach (Match annotation in Annotation.Matches(code))
+            foreach (Match annotation in RedScriptInteractionAnalyzer.Annotation.Matches(code))
             {
+                if (annotation.Groups["kind"].Value == "addField") continue;
                 Match method = Method.Match(code, annotation.Index + annotation.Length);
                 Match nextAnnotation = annotation.NextMatch();
                 if (!method.Success || nextAnnotation.Success && nextAnnotation.Index < method.Index) continue;
@@ -77,6 +93,7 @@ public static class RedScriptFlowEvidenceAnalyzer
                     Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(source.Text))),
                     SemanticEvidence.Sha256(target + "|" + declarationAndBody))
                 {
+                    Effect = EffectFor(continuation, body),
                     SourceStartIndex = annotation.Index,
                     SourceEndIndex = closingBrace
                 });
@@ -120,6 +137,73 @@ public static class RedScriptFlowEvidenceAnalyzer
             if (!ReturnPathContinues(body, returnToken)) return RedScriptContinuationEvidence.EarlyReturnBeforeContinuation;
         }
         return RedScriptContinuationEvidence.Continues;
+    }
+
+    private static WrapperEffect EffectFor(RedScriptContinuationEvidence continuation, string body)
+    {
+        if (continuation == RedScriptContinuationEvidence.NotApplicable) return WrapperEffect.None;
+        if (continuation == RedScriptContinuationEvidence.Missing) return WrapperEffect.NoForwarding;
+        if (continuation == RedScriptContinuationEvidence.EarlyReturnBeforeContinuation)
+        {
+            foreach (Match block in Regex.Matches(body, @"\b(?:switch\b[^{]*|if\s*\(*\s*false\s*\)*\s*)\{", RegexOptions.CultureInvariant))
+            {
+                if (body[block.Index] == ' ') continue;
+                int end = ClosingBrace(body, block.Index + block.Length - 1);
+                if (end < 0) return WrapperEffect.None;
+                int length = end - block.Index + 1;
+                body = body.Remove(block.Index, length).Insert(block.Index, new string(' ', length));
+            }
+            if (!Continuation.IsMatch(body)) return WrapperEffect.None;
+            if (ContinuationFor(RedScriptFlowKind.Wrap, body) == RedScriptContinuationEvidence.Continues)
+                return DirectEffect(body);
+            if (HasSuppressingReturn(body) || Regex.IsMatch(body, @"^[^{}]*\b(?:if|while)\b[^{]+\{[^{}]*\bwrappedMethod\s*\([^{}]*\}[^{}]*$", RegexOptions.CultureInvariant))
+                return WrapperEffect.ConditionalForwarding;
+            return WrapperEffect.None;
+        }
+
+        return DirectEffect(body);
+    }
+
+    private static WrapperEffect DirectEffect(string body)
+    {
+        Match[] direct = Continuation.Matches(body).Cast<Match>()
+            .Where(call => BraceDepthAt(body, call.Index) == 0 && StatementAlwaysContinues(body, call)).Take(2).ToArray();
+        if (direct.Length == 0) return WrapperEffect.None;
+        Match first = direct[0];
+        if (direct.Length == 2)
+        {
+            int separator = body.LastIndexOf(';', direct[1].Index);
+            if (separator > first.Index && !Return.Matches(body[..separator]).Cast<Match>().Any(token => BraceDepthAt(body, token.Index) == 0))
+                return WrapperEffect.RepeatedForwarding;
+        }
+        if (body[..first.Index].Trim() == "return")
+        {
+            int end = ClosingParenthesis(body, first.Index + first.Length - 1);
+            if (end >= 0 && body[(end + 1)..].TrimStart() is ['+' or '-' or '*' or '/' or '%', ..]) return WrapperEffect.ChangesResult;
+        }
+        return WrapperEffect.None;
+    }
+
+    internal static bool NeedsWrapperReview(IEnumerable<RedScriptFlowEvidence> flows)
+    {
+        string? firstProvider = null;
+        string? transformedBy = null;
+        bool multiple = false;
+        bool changesCalls = false;
+        foreach (RedScriptFlowEvidence flow in flows)
+        {
+            if (flow.Kind == RedScriptFlowKind.Add || flow.BodySha256 is null || flow.Confidence != EvidenceConfidence.ExactToken) continue;
+            firstProvider ??= flow.Provider;
+            multiple |= !string.Equals(flow.Provider, firstProvider, StringComparison.OrdinalIgnoreCase);
+            if (flow.Kind != RedScriptFlowKind.Wrap) continue;
+            if (flow.Effect == WrapperEffect.ChangesResult)
+            {
+                transformedBy ??= flow.Provider;
+                if (!string.Equals(transformedBy, flow.Provider, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            changesCalls |= flow.Effect is WrapperEffect.NoForwarding or WrapperEffect.ConditionalForwarding or WrapperEffect.RepeatedForwarding;
+        }
+        return multiple && changesCalls;
     }
 
     private static bool EveryBranchContinues(string body)

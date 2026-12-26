@@ -12,21 +12,29 @@
 
 [font=Arial][size=5][color=#FCEE0A][b]▍ DOWNLOAD[/b][/color][/size][/font]
 
-[font=Arial]The application is unsigned and self-contained. Windows may show an unknown-publisher warning. Download it only from Nexus Mods or the linked GitHub release. A SHA-256 checksum is available alongside the ZIP on GitHub.[/font]
+[font=Arial]The application is unsigned and self-contained. Windows may show an unknown-publisher warning. Download it only from Nexus Mods or the linked GitHub release.[/font]
+
+[font=Arial][b]Updating to 2.0?[/b] Extract the full ZIP to a new folder and point your shortcut or MO2 entry to the new copy. If you use Vortex, install the full ZIP through [b]Extensions[/b] and restart Vortex. Replacing just the EXE leaves the old extension in place.[/font]
 [line]
 
 [font=Arial][size=5][color=#FCEE0A][b]▍ WHAT IT DOES[/b][/color][/size][/font]
 [list]
 [*][font=Arial]Reads the active MO2 or Vortex profile, or a manually selected game folder.[/font][/*]
-[*][font=Arial]Shows archive winners, losers, identical files, and unresolved order problems.[/font][/*]
+[*][font=Arial]Shows your archive load order, which files each archive wins or loses, identical copies, and unresolved order problems.[/font][/*]
+[*][font=Arial]Lets you compare two mods and see which one supplies each shared file when the winner is known.[/font][/*]
 [*][font=Arial]Finds loose files installed by more than one active mod and shows the deployed owner.[/font][/*]
 [*][font=Arial]Inspects RedScript methods, literal CET callbacks, TweakXL changes, REDmods, and ArchiveXL manifests.[/font][/*]
-[*][font=Arial]Previews archive-order changes before Apply.[/font][/*]
-[*][font=Arial]Backs up and verifies modlist.txt, rescans, and offers Undo.[/font][/*]
+[*][font=Arial]Shows which files would change winners before you apply a new order.[/font][/*]
+[*][font=Arial]Creates or updates your archive list, backs up an existing list, verifies the change and offers Undo when available.[/font][/*]
+[*][font=Arial]Compares scans so you can see which mods, findings and file winners changed after an update.[/font][/*]
 [*][font=Arial]Exports a privacy-filtered support report.[/font][/*]
 [/list]
 
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/01-overview.png[/img]
+
+[font=Arial]In [b]Archive load order[/b], find a mod or archive, select it and click [b]Compare mods[/b] to see the files it shares. Preview moving it above or below another archive to see which files would change hands. A third mod may still win the file. In the example above, moving [b]Night City Neon[/b] above [b]After Hours[/b] changes the winner for four files. One of them is identical.[/font]
+
+[font=Arial]Two mods sharing a file is perfectly normal. If the version you want is already winning, you can leave the order alone. Losing one file doesn't mean the rest of the mod stops working.[/font]
 
 [font=Arial]Turn on [b]Show non-conflicting files[/b] to inspect unique files alongside overlaps. [b]Only in conflicting archives[/b] keeps that expanded view inside archives that have an overlap.[/font]
 
@@ -34,6 +42,8 @@
 [line]
 
 [font=Arial][size=5][color=#FCEE0A][b]▍ HOW TO READ CODE RESULTS[/b][/color][/size][/font]
+[font=Arial]Open [b]Investigate[/b] to review code and loose-file conflicts. The screenshots use example mods. You can narrow the results to two mods while keeping other contributors visible.[/font]
+
 [list]
 [*][font=Arial][b]Confirmed conflicts[/b] means active changes cannot coexist for the specific target. It does not mean the whole mods are incompatible.[/font][/*]
 [*][font=Arial][b]Needs review[/b] means one specific question remains unanswered. The card tells you what to check.[/font][/*]
@@ -44,30 +54,32 @@
 
 [font=Arial]The detail card explains what the source shows, why Conflict Studio showed it, what it does not prove, the mods involved, and what to do.[/font]
 
-[font=Arial]Use the two mod filters to narrow the list to a pair of mods. Findings still show any other contributors involved. The scan coverage summary shows which files were checked and where analysis is limited.[/font]
-
-[font=Arial]The [b]Files involved[/b] column lists the filenames. Select a finding to see each file's location on disk, open the file, show it in its folder, or copy its path.[/font]
+[font=Arial]Select a finding and look under [b]Files involved[/b] to open a file, show it in its folder, or copy its path. You can also enable the [b]Files involved[/b] column under [b]Columns[/b].[/font]
 
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/14-code-interactions.png[/img]
 
-[font=Arial][b]View code[/b] opens the exact recorded operations behind a code finding and highlights the relevant source. You can switch between the operations involved and expand the surrounding context. File-ownership rows that show one installed copy taking priority use [b]Files involved[/b] instead.[/font]
+[font=Arial][b]Compare code[/b] opens the exact recorded operations behind a code finding and highlights the relevant source. You can switch between the operations involved and expand the surrounding context. File-ownership rows that show one installed copy taking priority use [b]Files involved[/b] instead.[/font]
+
+[font=Arial]Two mods wrapping the same RedScript method can work together. Conflict Studio can flag wrappers that skip or repeat a call, or make competing changes to the same return value. Check the conditions in both scripts before deciding whether there's a problem.[/font]
 
 [font=Arial]The contributor overview lists the recorded operations and their source locations. [b]Inspect / find[/b] searches within a source file and lets you adjust its text size. Supported local TweakXL record references can be opened from the inspector, with [b]Back[/b] returning to the original source.[/font]
 
 [font=Arial][b]Compare surrounding text[/b] is optional. Its blue highlights show ordinary text differences between the excerpts; amber highlights identify the source supporting the selected finding.[/font]
 
-[font=Arial]This comparison shows code requesting a value of 8 while another mod declares 0 for the same field.[/font]
+[font=Arial]In this example, [b]Chase Camera[/b] requests 8 for [b]Camera.limit[/b] while [b]Free Look[/b] declares 0.[/font]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/15-source-comparison.png[/img]
 
-[font=Arial]This array comparison shows one source adding an entry while another removes it.[/font]
+[font=Arial][b]Street Weapons[/b] adds [b]StreetWeapons.ArmorBonus[/b] to the Crusher's stat modifiers. [b]Weapon Balance[/b] removes that same entry.[/font]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/16-array-comparison.png[/img]
 
-[font=Arial]Following a local record reference opens its captured definition. These are the file's declared fields, not a calculation of the final value in game.[/font]
+[font=Arial]Follow [b]StreetWeapons.ArmorBonus[/b] to see its definition. The record specifies an additive armor modifier of 25. Your final armor in game can differ.[/font]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/18-source-definition.png[/img]
 
-[font=Arial]Use [b]Reviewed[/b] to revisit findings you have already decided for this profile. [b]Save note · keep open[/b] records a note without accepting the finding. If source evidence changes, the previous review shows why it needs attention. Reviews are stored at [b]%LOCALAPPDATA%\Cyberpunk Conflict Studio\decisions\evidence-decisions.json[/b] and nothing is uploaded automatically. A support bundle you choose to export can include your review notes.[/font]
+[font=Arial]Use [b]Save open note[/b] to leave yourself a reminder without closing a finding, or [b]Save review[/b] to record your decision. [b]Reviewed[/b] lets you revisit those decisions. If the evidence changes, the finding can come back for review.[/font]
 
-[font=Arial][b]Compare scans[/b] compares findings from the current scan with the previous scan or a saved reference scan. Save a reference before changing mods, then scan again to see new findings, changed evidence and findings no longer detected. A disappeared finding is not automatically a fixed problem. Filters, columns and view layout are saved separately for each profile.[/font]
+[font=Arial]Reviews are stored at [b]%LOCALAPPDATA%\Cyberpunk Conflict Studio\decisions\evidence-decisions.json[/b].[/font]
+
+[font=Arial][b]Compare scans[/b] compares your current scan with the previous scan or a reference you save. It shows newly detected or missing mods, changed file winners, new findings, changed evidence and findings no longer detected. A disappeared finding is not automatically a fixed problem. Filters, columns and view layout are saved separately for each profile.[/font]
 
 [font=Arial]Source files can open normally in Windows or at their recorded line in a configured VS Code or Notepad++ editor. The built-in source views are read-only.[/font]
 [line]
@@ -76,10 +88,16 @@
 [spoiler]
 [list=1]
 [*][font=Arial]Click on the Home icon and open Extensions.[/font][/*]
-[*][font=Arial]Drop the downloaded ZIP onto the extension installer.[/font][/*]
+[*][font=Arial]Drop [b]Cyberpunk-Conflict-Studio-2.0.0.zip[/b] onto the extension installer. Check that [b]conflict-studio-bridge[/b] is enabled and shows [b]2.0.0[/b].[/font][/*]
 [*][font=Arial]Restart Vortex, activate your Cyberpunk profile, and deploy it.[/font][/*]
 [*][font=Arial]Launch Conflict Studio from Cyberpunk 2077 → Tools.[/font][/*]
 [/list]
+
+[font=Arial]You can also open Conflict Studio directly and select [b]Vortex[/b]. Leave Vortex running with your Cyberpunk profile active and deployed. Conflict Studio will request the current profile automatically.[/font]
+
+[font=Arial][b]Updating from 1.x?[/b] Install the full ZIP through Extensions and restart Vortex. An older extension may still provide scan results, but it cannot apply or undo archive-order changes from 2.0.[/font]
+
+[font=Arial]Version 2.0 distinguishes Vortex profile IDs that older versions could treat as identical. Your previous notes, reviews, view settings and scan history stay on disk. Conflict Studio starts fresh for each Vortex profile so those records do not show up under the wrong profile.[/font]
 
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/11-vortex-extensions-navigation.png[/img]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/12-vortex-extension-enabled.png[/img]
@@ -96,19 +114,35 @@
 [*][font=Arial]Add ConflictStudio.exe to Settings → Workarounds → Executables Blacklist.[/font][/*]
 [/list]
 
+[font=Arial]MO2 may warn you that a blacklisted executable won't see its virtual files. That's expected. Conflict Studio reads your physical mod folders and uses the selected profile to work out which mods are active and which files they supply.[/font]
+
+[font=Arial]If your instance is in AppData, select the folder containing [b]ModOrganizer.ini[/b] or paste the full INI path into Conflict Studio. Your instance and profile are remembered after a successful scan.[/font]
+
+[font=Arial]Your MO2 mod priority and archive load order can differ. Use [b]Preview MO2 priority[/b] to see how your existing priority would arrange your archives. Review the changed winners before applying. This leaves your MO2 left pane untouched.[/font]
+
+[font=Arial]If MO2's Cyberpunk plugin enforces archive order at launch, Conflict Studio shows the expected launch order separately. Check [b]Order details[/b] to see which file controls your order and where changes would be saved.[/font]
+
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/08-mo2-tool-setup.png[/img]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/09-mo2-settings-navigation.png[/img]
 [img]https://raw.githubusercontent.com/qcargile/Cyberpunk-Conflict-Studio/main/docs/nexus/media/10-mo2-blacklist.png[/img][/spoiler]
 [line]
 
 [font=Arial][size=5][color=#FCEE0A][b]▍ IMPORTANT[/b][/color][/size][/font]
+[font=Arial]For manual installations, extract the ZIP, run [b]ConflictStudio.exe[/b], select [b]Manual[/b] and choose your Cyberpunk 2077 game folder.[/font]
+
+[font=Arial]Regular archives use [b]archive\pc\mod\modlist.txt[/b] when an active list is available. Otherwise, Conflict Studio shows filename order. The higher archive normally wins when two archives supply the same file. REDmods have their own deployment order.[/font]
+
+[font=Arial]Conflict Studio never creates an archive list just by scanning. Use [b]Create custom order[/b] to preview saving the current order, or move archives and check the preview before applying. Check the save location first, especially if several profiles share it.[/font]
+
 [list]
 [*][font=Arial]Do not scan the same game through MO2 while Vortex files are deployed. Purge Vortex first or use the Vortex profile.[/font][/*]
 [*][font=Arial]Cyberpunk must be closed before archive-order writes. MO2 or Vortex may remain open.[/font][/*]
 [*][font=Arial]Conflict Studio does not merge archives, generate patches, or automatically sort mods.[/font][/*]
 [/list]
 
-[font=Arial]The first large-profile scan can take longer. Later scans reuse unchanged analysis. If something looks wrong, reproduce it once and copy the report from the Support tab.[/font]
+[font=Arial]The first large-profile scan can take longer. Later scans reuse unchanged analysis. Automatic history keeps the two most recent scans per installation and profile in compressed form. Saved references and recovery files are separate.[/font]
+
+[font=Arial]If something looks wrong, reproduce it once, open [b]Support[/b] and select [b]Copy report[/b].[/font]
 [line]
 
 [font=Arial][size=5][color=#FCEE0A][b]▍ REQUIREMENTS[/b][/color][/size][/font]

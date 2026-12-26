@@ -11,16 +11,25 @@ public sealed class ArchiveRailItem : INotifyPropertyChanged
     private ArchiveRelationshipTone _relationshipTone;
     private ArchiveDropCue _dropCue;
 
-    public ArchiveRailItem(string archiveName, bool isUnlisted = false)
+    public ArchiveRailItem(string archiveName, bool isUnlisted = false, int position = 1, string? provider = null)
     {
         ArchiveName = archiveName;
         IsUnlisted = isUnlisted;
+        Position = position;
+        Provider = provider ?? string.Empty;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public string ArchiveName { get; }
     public bool IsUnlisted { get; }
+    public int Position { get; }
+    public string Provider { get; }
+    public bool IsRedmod => ArchiveName.StartsWith("REDmod/", StringComparison.OrdinalIgnoreCase);
+    public string Source => IsRedmod ? $"REDmod · {Provider}" : Provider;
+
+    public bool Matches(string query) => ArchiveName.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || Provider.Contains(query, StringComparison.OrdinalIgnoreCase);
 
     public ArchiveRelationshipTone RelationshipTone
     {

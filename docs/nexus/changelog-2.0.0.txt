@@ -1,0 +1,19 @@
+Version 2.0.0
+Made Archive load order the first screen and added setup help for MO2, Vortex and manual installs
+Added Compare mods to show which archives share a file, who wins and whether another mod still takes priority
+Added the option to preview moving a selection above or below a competing archive
+Added search by mod or archive name and kept your selection, filters and place when you return from a search
+Added filters for changed winners so you can check which files change hands and whether the contents differ
+Added a preview of your existing MO2 priority without rearranging the left pane
+Fixed MO2 profile detection for AppData instances and custom folder locations
+Clarified which archive list is active, where changes will be saved and when MO2 controls the next launch
+Added previews for creating a custom order, returning to the default and restoring an inherited order
+Fixed misleading winner information when an archive list is incomplete or several mods share the same file
+Fixed Vortex scans rejecting valid profile information
+Separated Vortex profiles that older versions could mix up and kept their old records on disk
+Improved recovery after a failed refresh and protected newer edits when restoring an order
+Added checks for RedScript wrappers that skip or repeat a call or change the same return value
+Added a search across mods, files, records and methods, with Back taking you to the results you left
+Expanded Compare scans to show changed file winners, added or missing mods, unlisted archives and expired reviews
+Made searching, moving archives and reviewing large changes faster on big mod lists
+Compressed automatic scan history and limited it to the two most recent scans per installation and profile

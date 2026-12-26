@@ -24,20 +24,23 @@ public sealed record RedScriptOverlap(string Target, RedScriptOverlapKind Kind, 
 
 public static class RedScriptInteractionAnalyzer
 {
-    private static readonly Regex Annotation = new("^[ \\t]*@(?<kind>wrapMethod|replaceMethod|addMethod|addField)\\((?<class>[^)]+)\\)", RegexOptions.Compiled | RegexOptions.Multiline);
+    internal static readonly Regex Annotation = new(@"@(?<kind>wrapMethod|replaceMethod|addMethod|addField)\s*\(\s*(?<class>[^)]+?)\s*\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Method = new("\\bfunc\\s+(?<method>[A-Za-z_][A-Za-z0-9_]*)\\s*\\((?<parameters>[^)]*)\\)", RegexOptions.Compiled);
     private static readonly Regex Field = new("\\blet\\s+(?<field>[A-Za-z_][A-Za-z0-9_]*)\\s*:\\s*(?<type>[^;=]+)", RegexOptions.Compiled);
 
     public static RedScriptOverlap[] Analyze(IReadOnlyList<RedScriptSource> sources)
+        => Analyze(sources, RedScriptFlowEvidenceAnalyzer.Analyze(sources));
+
+    internal static RedScriptOverlap[] Analyze(IReadOnlyList<RedScriptSource> sources, IReadOnlyList<RedScriptFlowEvidence> flows)
     {
         ArgumentNullException.ThrowIfNull(sources);
-        Dictionary<(string Provider, string FilePath, string Target), Queue<string?>> bodies = RedScriptFlowEvidenceAnalyzer.Analyze(sources)
+        Dictionary<(string Provider, string FilePath, string Target), Queue<string?>> bodies = flows
             .GroupBy(value => (value.Provider, value.FilePath, value.Target))
             .ToDictionary(group => group.Key, group => new Queue<string?>(group.OrderBy(value => value.Line).Select(value => value.BodySha256)));
         List<RedScriptHook> hooks = [];
         foreach (RedScriptSource source in RedScriptConditionalSourceFilter.Filter(sources))
         {
-            string code = SourceTextMask.RedScript(source.Text, false);
+            string code = SourceTextMask.RedScript(source.Text, true);
             foreach (Match annotation in Annotation.Matches(code))
             {
                 RedScriptHookKind kind = annotation.Groups["kind"].Value switch

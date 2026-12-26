@@ -94,9 +94,16 @@ public static class ArchiveResourceIndexBuilder
                     : unresolved || comparison == ArchivePayloadRelation.Unknown ? ArchivePayloadRelation.Unknown
                     : index == 0 ? ArchivePayloadRelation.NotApplicable
                     : comparison;
-                string[]? overriddenArchives = disposition is ArchiveResourceDisposition.Winning or ArchiveResourceDisposition.WinningAndLosing
-                    ? ordered.Skip(index + 1).Select(value => value.ArchiveName).ToArray()
-                    : null;
+                string[]? overriddenArchives = null;
+                if (disposition is ArchiveResourceDisposition.Winning or ArchiveResourceDisposition.WinningAndLosing)
+                {
+                    var lower = ordered.Skip(index + 1);
+                    if (unlisted.Contains(provider.ArchiveName))
+                        lower = lower.Where(other => !ArchiveRelationshipProjection.UnlistedRelationshipIsUnresolved(provider.ArchiveName, other.ArchiveName, unlisted));
+                    overriddenArchives = lower.Select(value => value.ArchiveName).ToArray();
+                    if (overriddenArchives.Length == 0 && disposition == ArchiveResourceDisposition.WinningAndLosing)
+                        disposition = ArchiveResourceDisposition.Losing;
+                }
                 Add(buckets, provider, disposition, winner, archiveNames, relation, overriddenArchives);
             }
         }

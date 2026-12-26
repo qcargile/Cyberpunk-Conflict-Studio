@@ -10,9 +10,14 @@ public sealed record ArchiveOrderObservation(string ProfileId, string DirectoryP
     public string OrderFileName { get; internal init; } = "modlist.txt";
     internal string? BackupDirectoryPath { get; init; }
     internal ProfileInputSnapshot? InheritedOrder { get; init; }
+    internal ArchiveOrderEvidence? Evidence { get; init; }
+    public string? WriteBlockedReason { get; init; }
 }
 
-public sealed record ArchiveOrderPreview(ArchiveOrderObservation Observation, string[] ProposedOrder, string[] ChangedArchives);
+public sealed record ArchiveOrderPreview(ArchiveOrderObservation Observation, string[] ProposedOrder, string[] ChangedArchives)
+{
+    public bool RemoveOverride { get; init; }
+}
 
 public interface IArchiveOrderWriter
 {
@@ -34,12 +39,13 @@ public static class ArchiveOrderScanner
             .OrderBy(value => value.Name, StringComparer.Ordinal)
             .ToArray();
         string orderPath = Path.Combine(directory, "modlist.txt");
-        if (!File.Exists(orderPath)) return new ArchiveOrderObservation(profileId, directory, null, archives, archives.Select(value => value.Name).ToArray());
-
-        byte[] bytes = File.ReadAllBytes(orderPath);
-        string[] order = ArchiveOrderText.ArchiveEntries(File.ReadAllLines(orderPath));
-        ArchiveOrderPlanner.RequireComplete(archives, order);
-        return new ArchiveOrderObservation(profileId, directory, Hash(bytes), archives, order);
+        byte[]? bytes = LegacyArchiveOrder.Read(orderPath);
+        var (order, evidence) = LegacyArchiveOrder.Resolve(archives.Select(archive => archive.Name).ToArray(), "Game directory", orderPath, bytes);
+        return new ArchiveOrderObservation(profileId, directory, bytes is null ? null : Hash(bytes), archives, order)
+        {
+            Evidence = evidence,
+            WriteBlockedReason = evidence.Kind == ArchiveOrderEvidenceKind.Unresolved && !evidence.IsRepairableLegacyOrder ? evidence.Message : null
+        };
     }
 
     private static ArchiveFingerprint Fingerprint(string path)
@@ -91,23 +97,26 @@ public static class ArchiveOrderText
     public static string[] ArchiveEntries(IEnumerable<string> lines)
     {
         ArgumentNullException.ThrowIfNull(lines);
-        return lines.Select(value => value.Trim().TrimStart('\uFEFF')).Where(value => value.EndsWith(".archive", StringComparison.OrdinalIgnoreCase)).ToArray();
+        return lines.Select(value => value.TrimStart('\uFEFF').Trim()).Where(IsArchive).ToArray();
     }
+
+    internal static bool IsArchive(string value)
+        => value.EndsWith(".archive", StringComparison.OrdinalIgnoreCase);
 
     public static byte[] Merge(byte[]? existing, IReadOnlyList<string> proposedOrder, bool preserveInactiveArchives = false)
     {
         ArgumentNullException.ThrowIfNull(proposedOrder);
         if (existing is null) return System.Text.Encoding.UTF8.GetBytes(string.Join("\r\n", proposedOrder) + "\r\n");
-        string[] lines = System.Text.Encoding.UTF8.GetString(existing).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(value => value.Trim().TrimStart('\uFEFF')).Where(value => value.Length > 0).ToArray();
+        string[] lines = System.Text.Encoding.UTF8.GetString(existing).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(value => value.TrimStart('\uFEFF').Trim()).Where(value => value.Length > 0).ToArray();
         Queue<string> archives = new(proposedOrder);
-        HashSet<string>? active = preserveInactiveArchives ? proposedOrder.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
+        HashSet<string> active = proposedOrder.ToHashSet(StringComparer.OrdinalIgnoreCase);
         HashSet<string>? inactive = preserveInactiveArchives ? new(StringComparer.OrdinalIgnoreCase) : null;
         List<string> merged = [];
         foreach (string line in lines)
         {
-            if (line.EndsWith(".archive", StringComparison.OrdinalIgnoreCase))
+            if (IsArchive(line) && (active.Contains(line) || !IsComment(line)))
             {
-                if (active is not null && !active.Contains(line))
+                if (preserveInactiveArchives && !active.Contains(line))
                 {
                     if (inactive!.Add(line)) merged.Add(line);
                 }
@@ -121,6 +130,8 @@ public static class ArchiveOrderText
         merged.AddRange(archives);
         return System.Text.Encoding.UTF8.GetBytes(string.Join("\r\n", merged) + "\r\n");
     }
+
+    internal static bool IsComment(string value) => value.StartsWith('#') || value.StartsWith(';') || value.StartsWith("//", StringComparison.Ordinal);
 }
 
 public static class ManagedArchiveOrderObserver
@@ -130,38 +141,63 @@ public static class ManagedArchiveOrderObserver
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(target);
         ArchiveFingerprint[] archives = profile.Archives.Select(value => new ArchiveFingerprint(value.ArchiveName, value.Size, value.Sha256)).ToArray();
+        string path = Path.GetFullPath(target.ModlistPath);
+        bool preserveInactiveArchives = target.ManagerKind == ModManagerKind.Mo2 && Mo2ProfileArchiveOrder.IsProfilePath(profile.ProfileModlistPath, path);
+        bool canonical = preserveInactiveArchives && string.Equals(Path.GetFileName(path), "archive-order.txt", StringComparison.OrdinalIgnoreCase);
+        ArchiveOrderEvidence? evidence = profile.OrderEvidence;
         string[] order = profile.EffectiveOrder;
+        string? blocked = target.WriteBlockedReason;
         string? hash = null;
-        if (File.Exists(target.ModlistPath))
+        ProfileInputSnapshot? inheritedOrder = null;
+        if (evidence is { Kind: ArchiveOrderEvidenceKind.Unresolved, IsRepairableLegacyOrder: false }) blocked ??= evidence.Message;
+        if (blocked is null)
         {
-            byte[] bytes = File.ReadAllBytes(target.ModlistPath);
-            hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
-            HashSet<string> active = archives.Select(value => value.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            string[] managedOrder = ArchiveOrderText.ArchiveEntries(File.ReadAllLines(target.ModlistPath)).Where(active.Contains).ToArray();
             try
             {
-                ArchiveOrderPlanner.RequireComplete(archives, managedOrder);
-                order = managedOrder;
+                byte[]? bytes = LegacyArchiveOrder.Read(path);
+                hash = bytes is null ? null : Convert.ToHexStringLower(SHA256.HashData(bytes));
+                if (evidence is null && bytes is not null)
+                {
+                    var parsed = LegacyArchiveOrder.Resolve(archives.Select(value => value.Name).ToArray(), target.Provider, path, bytes);
+                    if (parsed.Evidence.Kind == ArchiveOrderEvidenceKind.Unresolved && !parsed.Evidence.IsRepairableLegacyOrder)
+                        blocked = parsed.Evidence.Message;
+                    else if (parsed.Evidence.MissingEntries.Length == 0 && parsed.Evidence.DuplicateEntries.Length == 0) order = parsed.Order;
+                    else if (!allowIncompleteOrder) throw new ArchiveOrderException("The archive order must include every discovered archive exactly once.");
+                    evidence = parsed.Evidence;
+                }
+                else if (evidence is not null)
+                {
+                    if (evidence.AbsentSources.Contains(path, StringComparer.OrdinalIgnoreCase) && bytes is not null)
+                        blocked = "An archive order appeared after the scan. Scan again before saving.";
+                    if (evidence.SourcePath is string sourcePath)
+                    {
+                        if (string.Equals(Path.GetFullPath(sourcePath), path, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (evidence.SourceFingerprints.TryGetValue(path, out string? expected) && hash != expected)
+                                blocked = "The active archive order changed after the scan. Scan again before saving.";
+                        }
+                        else if (bytes is null)
+                        {
+                            inheritedOrder = ProfileInputGuard.Capture(sourcePath);
+                            if (!evidence.SourceFingerprints.TryGetValue(inheritedOrder.Path, out string? expected) || inheritedOrder.Sha256 != expected)
+                                blocked = "The inherited archive order changed after the scan. Scan again before saving.";
+                        }
+                        else blocked = "The archive order destination no longer matches the active source. Scan again before saving.";
+                    }
+                }
             }
-            catch (ArchiveOrderException) when (allowIncompleteOrder)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                order = profile.EffectiveOrder;
+                blocked = $"The archive order could not be inspected. Scan again before saving. {ex.Message}";
             }
         }
-        bool preserveInactiveArchives = target.ManagerKind == ModManagerKind.Mo2 && Mo2ProfileArchiveOrder.IsProfilePath(profile.ProfileModlistPath, target.ModlistPath);
-        bool canonicalProfileOrder = preserveInactiveArchives && string.Equals(Path.GetFileName(target.ModlistPath), "archive-order.txt", StringComparison.OrdinalIgnoreCase);
-        ProfileInputSnapshot? inheritedOrder = null;
-        if (canonicalProfileOrder && hash is null && profile.OrderEvidence?.SourcePath is string sourcePath && string.Equals(Path.GetFileName(sourcePath), "modlist.txt", StringComparison.OrdinalIgnoreCase) && Mo2ProfileArchiveOrder.IsProfilePath(profile.ProfileModlistPath, sourcePath))
+        return new ArchiveOrderObservation(profile.ProfileName, Path.GetDirectoryName(path)!, hash, archives, order, preserveInactiveArchives)
         {
-            Mo2ProfileArchiveOrder.RequireNoRedirect(sourcePath);
-            inheritedOrder = ProfileInputGuard.Capture(sourcePath);
-            if (!profile.OrderEvidence.SourceFingerprints.TryGetValue(inheritedOrder.Path, out string? expectedHash) || !string.Equals(inheritedOrder.Sha256, expectedHash, StringComparison.Ordinal)) throw new ArchiveOrderException("The inherited profile archive order changed after the scan.");
-        }
-        return new ArchiveOrderObservation(profile.ProfileName, Path.GetDirectoryName(target.ModlistPath)!, hash, archives, order, preserveInactiveArchives)
-        {
-            OrderFileName = Path.GetFileName(target.ModlistPath),
-            BackupDirectoryPath = canonicalProfileOrder ? Path.Combine(Path.GetDirectoryName(target.ModlistPath)!, "archive-order", "backups") : null,
-            InheritedOrder = inheritedOrder
+            OrderFileName = Path.GetFileName(path),
+            BackupDirectoryPath = canonical ? Path.Combine(Path.GetDirectoryName(path)!, "archive-order", "backups") : null,
+            InheritedOrder = inheritedOrder,
+            Evidence = evidence,
+            WriteBlockedReason = blocked
         };
     }
 }
@@ -193,6 +229,8 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
         ArgumentNullException.ThrowIfNull(preview);
         ArgumentNullException.ThrowIfNull(currentArchives);
         ArgumentNullException.ThrowIfNull(currentArchivesAtCommit);
+        if (preview.Observation.WriteBlockedReason is { } blocked) throw new ArchiveOrderException(blocked);
+        ArchiveOrderPlanner.RequireComplete(preview.Observation.Archives, preview.ProposedOrder);
         if (!SameInventory(preview.Observation.Archives, currentArchives)) throw new ArchiveOrderException("The archive inventory changed after the preview. Scan again before applying.");
         EnsureGameNotRunning();
         string orderPath = Path.Combine(preview.Observation.DirectoryPath, preview.Observation.OrderFileName);
@@ -206,15 +244,23 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
         if (!string.Equals(currentHash, preview.Observation.OrderFileSha256, StringComparison.Ordinal)) throw new ArchiveOrderException("The archive order file changed after the scan.");
 
         ProfileInputSnapshot? inheritedOrder = preview.Observation.InheritedOrder;
-        if (inheritedOrder is not null) ProfileInputGuard.RequireUnchanged(inheritedOrder);
+        ArchiveOrderEvidence? source = preview.Observation.Evidence;
+        ArchiveOrderFallback? fallback = preview.RemoveOverride ? source?.InheritedOrder : null;
+        if (preview.RemoveOverride && (existing is null || fallback is null || fallback.Evidence.Kind == ArchiveOrderEvidenceKind.Unresolved
+            || !string.Equals(source?.SourcePath, orderPath, StringComparison.OrdinalIgnoreCase)
+            || !preview.ProposedOrder.SequenceEqual(fallback.Order, StringComparer.OrdinalIgnoreCase)))
+            throw new ArchiveOrderException("The selected order cannot be removed without a verified default or inherited order. Scan again.");
+        RequireOtherSources(source, orderPath);
+        RequireOtherSources(fallback?.Evidence, orderPath);
         string? backupPath = existing is null ? null : Backup(orderPath, existing, preview.Observation.BackupDirectoryPath);
-        byte[] expected = ArchiveOrderText.Merge(existing ?? inheritedOrder?.Content, preview.ProposedOrder, preview.Observation.PreserveInactiveArchives);
+        byte[]? expected = preview.RemoveOverride ? null : ArchiveOrderText.Merge(existing ?? inheritedOrder?.Content, preview.ProposedOrder, preview.Observation.PreserveInactiveArchives);
         string temporary = orderPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         bool replaced = false;
         try
         {
-            using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            if (expected is not null)
             {
+                using FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
                 stream.Write(expected);
                 stream.Flush(true);
             }
@@ -228,22 +274,37 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
             if (inheritedOrder is not null)
             {
                 Mo2ProfileArchiveOrder.RequireNoRedirect(inheritedOrder.Path);
-                ProfileInputGuard.RequireUnchanged(inheritedOrder);
             }
-            File.Move(temporary, orderPath, true);
+            RequireOtherSources(source, orderPath);
+            RequireOtherSources(fallback?.Evidence, orderPath);
+            if (expected is null) File.Delete(orderPath);
+            else File.Move(temporary, orderPath, existing is not null);
             replaced = true;
-            bool verified = _readAllBytes(orderPath).AsSpan().SequenceEqual(expected);
+            bool verified = expected is null ? LegacyArchiveOrder.Read(orderPath) is null : _readAllBytes(orderPath).AsSpan().SequenceEqual(expected);
             if (!verified) throw new ArchiveOrderException("The archive order file did not verify after writing.");
-            return new ArchiveOrderApplyResult(backupPath, true, existing is not null, Hash(expected)) { InheritedOrder = inheritedOrder };
+            RequireOtherSources(fallback?.Evidence, orderPath);
+            return new ArchiveOrderApplyResult(backupPath, true, existing is not null, expected is null ? string.Empty : Hash(expected))
+            {
+                InheritedOrder = inheritedOrder,
+                RemovedOverride = preview.RemoveOverride,
+                BackupSha256 = currentHash,
+                ReturnEvidence = preview.RemoveOverride ? fallback?.Evidence : existing is null ? source : null,
+                SavedInventory = currentArchives.ToArray(),
+                TargetPath = orderPath
+            };
         }
         catch (Exception exception) when (replaced)
         {
             byte[]? current = File.Exists(orderPath) ? File.ReadAllBytes(orderPath) : null;
-            if (current is null || !current.AsSpan().SequenceEqual(expected)) throw new ArchiveOrderException($"Archive order verification failed and the file changed during verification; automatic rollback was not attempted: {exception.Message}");
+            if (expected is null ? current is not null : current is null || !current.AsSpan().SequenceEqual(expected)) throw new ArchiveOrderException($"Archive order verification failed and the file changed during verification; automatic rollback was not attempted: {exception.Message}");
             try
             {
                 if (existing is null) File.Delete(orderPath);
-                else File.WriteAllBytes(orderPath, existing);
+                else
+                {
+                    File.WriteAllBytes(temporary, existing);
+                    File.Move(temporary, orderPath, expected is not null);
+                }
                 byte[]? restored = File.Exists(orderPath) ? File.ReadAllBytes(orderPath) : null;
                 bool restoredExactly = existing is null ? restored is null : restored is not null && restored.AsSpan().SequenceEqual(existing);
                 if (!restoredExactly) throw new IOException("The previous archive order did not verify after rollback.");
@@ -267,6 +328,7 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
     {
         EnsureGameNotRunning();
         string fullTargetPath = Path.GetFullPath(targetPath);
+        if (result.TargetPath is not null && !string.Equals(result.TargetPath, fullTargetPath, StringComparison.OrdinalIgnoreCase)) throw new ArchiveOrderException("The archive order destination changed. Scan again before restoring.");
         bool canonicalProfileOrder = string.Equals(Path.GetFileName(fullTargetPath), "archive-order.txt", StringComparison.OrdinalIgnoreCase);
         if (canonicalProfileOrder)
         {
@@ -281,12 +343,23 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
             authorizeCommit?.Invoke();
             EnsureGameNotRunning();
             if (canonicalProfileOrder) Mo2ProfileArchiveOrder.RequireNoRedirect(fullTargetPath);
-            if (result.InheritedOrder is not null)
-            {
-                Mo2ProfileArchiveOrder.RequireNoRedirect(result.InheritedOrder.Path);
-                ProfileInputGuard.RequireUnchanged(result.InheritedOrder);
-            }
+            RequireOtherSources(result.ReturnEvidence, fullTargetPath);
+            if (result.InheritedOrder is not null) Mo2ProfileArchiveOrder.RequireNoRedirect(result.InheritedOrder.Path);
         });
+    }
+
+    private static void RequireOtherSources(ArchiveOrderEvidence? evidence, string target)
+    {
+        if (evidence is null) return;
+        foreach (string absent in evidence.AbsentSources)
+            if (!string.Equals(absent, target, StringComparison.OrdinalIgnoreCase)) ProfileInputGuard.RequireStillAbsent(absent);
+        foreach ((string path, string expected) in evidence.SourceFingerprints)
+        {
+            if (string.Equals(path, target, StringComparison.OrdinalIgnoreCase)) continue;
+            byte[]? bytes = LegacyArchiveOrder.Read(path);
+            if (bytes is null || Hash(bytes) != expected)
+                throw new ProfileInputChangedException("The inherited archive order changed. Scan again and review the new order before proceeding.");
+        }
     }
 
     private void EnsureGameNotRunning()
@@ -326,7 +399,7 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
 
     private static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
-    private static bool SameInventory(ArchiveFingerprint[] observed, IReadOnlyList<ArchiveFingerprint> current)
+    internal static bool SameInventory(ArchiveFingerprint[] observed, IReadOnlyList<ArchiveFingerprint> current)
     {
         if (observed.Length != current.Count) return false;
         Dictionary<string, ArchiveFingerprint> values = current.ToDictionary(value => value.Name, StringComparer.OrdinalIgnoreCase);
@@ -338,6 +411,24 @@ public sealed class ArchiveOrderWriter : IArchiveOrderWriter
 
 public sealed record ArchiveOrderApplyResult(string? BackupPath, bool Verified, bool TargetPreviouslyExisted, string WrittenSha256)
 {
+    public bool RemovedOverride { get; init; }
+    internal string? TargetPath { get; init; }
+    internal string? BackupSha256 { get; init; }
+    internal ArchiveOrderEvidence? ReturnEvidence { get; init; }
+    internal ArchiveFingerprint[]? SavedInventory { get; init; }
+
+    public void RequireUndoInputs(IReadOnlyList<ArchiveFingerprint> current, ArchiveOrderEvidence? active)
+    {
+        if (SavedInventory is not null && !ArchiveOrderWriter.SameInventory(SavedInventory, current))
+            throw new ArchiveOrderException("The active archives changed since this order was saved. Scan again and review the order before making changes.");
+        if (TargetPreviouslyExisted || ReturnEvidence?.Mo2ProfilePath is null) return;
+        var prior = ReturnEvidence with
+        {
+            AbsentSources = ReturnEvidence.AbsentSources.Where(path => !string.Equals(path, TargetPath, StringComparison.OrdinalIgnoreCase)).ToArray()
+        };
+        if (!LegacyArchiveOrder.SameSource(prior, active?.InheritedOrder?.Evidence))
+            throw new ArchiveOrderException("The inherited order changed. Scan again and preview the current inherited order before removing this override.");
+    }
     internal ProfileInputSnapshot? InheritedOrder { get; init; }
 }
 

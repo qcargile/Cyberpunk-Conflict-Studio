@@ -1,6 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
-
 namespace ConflictStudio.Core;
 
 public static class VortexArchiveProfileScanner
@@ -18,13 +15,13 @@ public static class VortexArchiveProfileScanner
         return result;
     }
 
-    internal static Mo2ArchiveProfile Scan(VortexManagerContext context, IProgress<ScanProgress>? progress, VortexMovedFiles? movedFiles, CancellationToken cancellationToken)
-        => Scan(context, progress, ArchiveFingerprintParallelism, FileSha256.Fingerprint, movedFiles, cancellationToken);
+    internal static Mo2ArchiveProfile Scan(VortexManagerContext context, IProgress<ScanProgress>? progress, VortexMovedFiles? movedFiles, CancellationToken cancellationToken, string? deploymentIssue = null)
+        => Scan(context, progress, ArchiveFingerprintParallelism, FileSha256.Fingerprint, movedFiles, cancellationToken, deploymentIssue);
 
     internal static Mo2ArchiveProfile Scan(VortexManagerContext context, IProgress<ScanProgress>? progress, int maximumParallelism, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, CancellationToken cancellationToken)
         => Scan(context, progress, maximumParallelism, fingerprintFile, null, cancellationToken);
 
-    private static Mo2ArchiveProfile Scan(VortexManagerContext context, IProgress<ScanProgress>? progress, int maximumParallelism, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, VortexMovedFiles? movedFiles, CancellationToken cancellationToken)
+    private static Mo2ArchiveProfile Scan(VortexManagerContext context, IProgress<ScanProgress>? progress, int maximumParallelism, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, VortexMovedFiles? movedFiles, CancellationToken cancellationToken, string? deploymentIssue = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(fingerprintFile);
@@ -75,10 +72,18 @@ public static class VortexArchiveProfileScanner
         }
         Mo2Archive[] filenameOrder = effective.Values.OrderBy(value => value.ArchiveName, StringComparer.Ordinal).ToArray();
         string orderPath = Path.Combine(context.GameRoot, "archive", "pc", "mod", "modlist.txt");
-        (string[] order, ArchiveOrderEvidence evidence) = ResolveOrder(context, filenameOrder, orderPath, failures);
+        (string[] order, ArchiveOrderEvidence evidence) = ResolveOrder(context, filenameOrder, orderPath, failures, deploymentIssue);
         Dictionary<string, Mo2Archive> byName = filenameOrder.ToDictionary(value => value.ArchiveName, StringComparer.OrdinalIgnoreCase);
-        Mo2Archive[] ordered = order.Where(byName.ContainsKey).Select(value => byName[value]).Concat(filenameOrder.Where(value => !order.Contains(value.ArchiveName, StringComparer.OrdinalIgnoreCase))).ToArray();
-        if (failures.Any(value => value.Surface is "Archive enumeration" or "Archive fingerprint" or "Archive winner")) evidence = new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, evidence.Provider, evidence.SourcePath, "At least one active Vortex archive could not be fingerprinted, so the archive set is incomplete.") { SourcePaths = evidence.SourcePaths, IgnoredEntries = evidence.IgnoredEntries, MissingEntries = evidence.MissingEntries, UnlistedArchives = evidence.UnlistedArchives, DuplicateEntries = evidence.DuplicateEntries, SourceFingerprints = evidence.SourceFingerprints, AbsentSources = evidence.AbsentSources, ProblemLane = ArchiveOrderProblemLane.Legacy, IncompleteArchiveLane = ArchiveOrderProblemLane.Legacy };
+        Mo2Archive[] ordered = order.Select(name => byName[name]).ToArray();
+        if (failures.Any(value => value.Surface is "Archive enumeration" or "Archive fingerprint" or "Archive winner"))
+            evidence = evidence with
+            {
+                Kind = ArchiveOrderEvidenceKind.Unresolved,
+                Message = "At least one active Vortex archive could not be fingerprinted, so the archive set is incomplete.",
+                ProblemLane = ArchiveOrderProblemLane.Legacy,
+                IncompleteArchiveLane = ArchiveOrderProblemLane.Legacy,
+                InheritedOrder = null
+            };
         return new Mo2ArchiveProfile(context.ProfileName, orderPath, ordered, order, evidence) { Failures = failures.ToArray() };
     }
 
@@ -105,40 +110,45 @@ public static class VortexArchiveProfileScanner
         }
     }
 
-    private static (string[] Order, ArchiveOrderEvidence Evidence) ResolveOrder(VortexManagerContext context, Mo2Archive[] archives, string orderPath, List<SourceAnalysisFailure> failures)
+    internal static string DeploymentIssue(VortexManagerContext context)
+    {
+        if (context.TargetRelocatedFileCount > 0)
+            return $"Vortex uses target relocation for {context.TargetRelocatedFileCount:N0} relevant deployed file{(context.TargetRelocatedFileCount == 1 ? string.Empty : "s")}. Conflict Studio cannot map those paths to their staging sources. Only deployed game files were scanned. Redeploying will not change this bridge limitation.";
+        if (!context.DeploymentInventoryComplete)
+            return "Vortex returned an incomplete deployment inventory. Refresh the active profile before relying on archive winners.";
+        if (context.UnmappedRelevantFileCount > 0)
+            return $"Vortex could not map {context.UnmappedRelevantFileCount:N0} deployed files to active providers. Check the active profile and staging paths, then refresh.";
+        return "Deployment is pending. Deploy the active Vortex profile, then refresh to check archive winners.";
+    }
+
+    private static (string[] Order, ArchiveOrderEvidence Evidence) ResolveOrder(VortexManagerContext context, Mo2Archive[] archives, string orderPath, List<SourceAnalysisFailure> failures, string? deploymentIssue)
     {
         string[] discovered = archives.Select(value => value.ArchiveName).ToArray();
-        if (!context.DeploymentFresh) return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, "Archive winners cannot be determined until Vortex deploys the active profile.") { ProblemLane = ArchiveOrderProblemLane.Legacy });
-        if (!File.Exists(orderPath)) return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.FilenameFallback, "Vortex", null, "No deployed archive modlist.txt exists. Cyberpunk filename order is used."));
-        byte[] bytes;
-        try
+        if (context.ArchiveOrderUnavailable)
         {
-            bytes = File.ReadAllBytes(orderPath);
+            const string message = "Vortex could not read archive\\pc\\mod\\modlist.txt. Close programs locking it or check file access, then refresh the profile before changing archive order.";
+            failures.Add(new SourceAnalysisFailure("Vortex", orderPath, "Archive order", message));
+            return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, message) { ProblemLane = ArchiveOrderProblemLane.Legacy });
         }
+        if (!context.DeploymentFresh) return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, deploymentIssue ?? DeploymentIssue(context)) { ProblemLane = ArchiveOrderProblemLane.Legacy });
+        byte[]? bytes;
+        try { bytes = LegacyArchiveOrder.Read(orderPath); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             failures.Add(new SourceAnalysisFailure("Vortex", orderPath, "Archive order", exception.Message));
-            return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, "The deployed Vortex archive order file could not be read.") { ProblemLane = ArchiveOrderProblemLane.Legacy });
+            return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, "The deployed Vortex archive order file could not be read. Close programs locking modlist.txt or check file access, then refresh the profile.") { ProblemLane = ArchiveOrderProblemLane.Legacy });
         }
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        Dictionary<string, string> source = new(StringComparer.OrdinalIgnoreCase) { [Path.GetFullPath(orderPath)] = sha256 };
-        if (context.ArchiveOrderSha256 is not null && !string.Equals(context.ArchiveOrderSha256, sha256, StringComparison.OrdinalIgnoreCase)) return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, "The archive order changed after Vortex exported this profile context. Refresh the Vortex bridge before scanning.") { SourceFingerprints = source, ProblemLane = ArchiveOrderProblemLane.Legacy });
-        string[] allEntries = ArchiveOrderText.ArchiveEntries(Encoding.UTF8.GetString(bytes).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
-        HashSet<string> active = discovered.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        string[] order = allEntries.Where(active.Contains).ToArray();
-        string[] ignored = allEntries.Where(value => !active.Contains(value)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        string[] missing = discovered.Where(value => !order.Contains(value, StringComparer.OrdinalIgnoreCase)).ToArray();
-        string[] duplicates = order.GroupBy(value => value, StringComparer.OrdinalIgnoreCase).Where(value => value.Count() > 1).Select(value => value.Key).ToArray();
-        string[] effectiveOrder = ArchiveOrderPlanner.CreateRepairOrder(discovered, order);
-        if (duplicates.Length == 0)
+        var resolved = LegacyArchiveOrder.Resolve(discovered, "Vortex", orderPath, bytes);
+        string? fingerprint = resolved.Evidence.SourceFingerprints.GetValueOrDefault(Path.GetFullPath(orderPath));
+        if (string.Equals(context.ArchiveOrderSha256, fingerprint, StringComparison.OrdinalIgnoreCase)) return resolved;
+        return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath,
+            "The archive order changed after Vortex exported this profile context. Refresh the Vortex bridge before scanning.")
         {
-            string partial = missing.Length == 0 ? string.Empty : $" {missing.Length} active archive{(missing.Length == 1 ? " is" : "s are")} unlisted and load{(missing.Length == 1 ? "s" : string.Empty)} after every listed archive: {string.Join(", ", missing)}.";
-            return (effectiveOrder, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.ManagedModlist, "Vortex", orderPath, $"Archive winners use the active Vortex archive load order.{partial}") { IgnoredEntries = ignored, MissingEntries = missing, UnlistedArchives = missing, SourceFingerprints = source });
-        }
-        else
-        {
-            return (effectiveOrder, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, "Vortex", orderPath, "The deployed Vortex archive order lists an active archive more than once.") { IgnoredEntries = ignored, MissingEntries = missing, DuplicateEntries = duplicates, SourceFingerprints = source, ProblemLane = ArchiveOrderProblemLane.Legacy });
-        }
+            SourceFingerprints = resolved.Evidence.SourceFingerprints,
+            AbsentSources = resolved.Evidence.AbsentSources,
+            RequiresVortexRefresh = true,
+            ProblemLane = ArchiveOrderProblemLane.Legacy
+        });
     }
 
     private static Mo2Archive Fingerprint(string provider, string path, string archiveName, Action<long> progress, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, CancellationToken cancellationToken)

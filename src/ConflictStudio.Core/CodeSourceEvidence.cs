@@ -115,7 +115,6 @@ public static class CodeSourceReader
 
 internal static class CodeSourceEvidenceBuilder
 {
-    private static readonly Regex Annotation = new("^[ \\t]*@(?<kind>wrapMethod|replaceMethod|addMethod|addField)\\((?<class>[^)]+)\\)", RegexOptions.Compiled | RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Regex Field = new("\\blet\\s+(?<field>[A-Za-z_][A-Za-z0-9_]*)\\s*:[^;=]+(?:[=][^;]+)?;", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Lifecycle = new("\\bregisterForEvent\\s*\\(", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
@@ -170,7 +169,7 @@ internal static class CodeSourceEvidenceBuilder
         {
             if (!TryContext(source.Provider, source.FilePath, contexts, out SourceContext context)) continue;
             string syntax = SourceTextMask.RedScript(source.Text, true);
-            foreach (Match annotation in Annotation.Matches(syntax).Where(value => value.Groups["kind"].Value == "addField"))
+            foreach (Match annotation in RedScriptInteractionAnalyzer.Annotation.Matches(syntax).Where(value => value.Groups["kind"].Value == "addField"))
             {
                 Match field = Field.Match(syntax, annotation.Index + annotation.Length);
                 Match nextAnnotation = annotation.NextMatch();

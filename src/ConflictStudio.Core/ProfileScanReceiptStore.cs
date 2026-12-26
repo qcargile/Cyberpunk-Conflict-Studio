@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -8,7 +9,9 @@ public static class ProfileScanReceiptStore
 {
     private static readonly JsonSerializerOptions Options = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, WriteIndented = true };
 
-    public static void Write(string path, ProfileScanReceipt receipt)
+    private static readonly JsonSerializerOptions Compact = new(Options) { WriteIndented = false };
+
+    public static void Write(string path, ProfileScanReceipt receipt, bool overwrite = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         Validate(receipt);
@@ -17,13 +20,17 @@ public static class ProfileScanReceiptStore
         string temporary = fullPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(receipt, Options);
-            using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+            using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.SequentialScan))
             {
-                stream.Write(bytes);
+                if (fullPath.EndsWith(".json.gz", StringComparison.OrdinalIgnoreCase))
+                {
+                    using GZipStream compressed = new(stream, CompressionLevel.Fastest, leaveOpen: true);
+                    JsonSerializer.Serialize(compressed, receipt, Compact);
+                }
+                else JsonSerializer.Serialize(stream, receipt, Options);
                 stream.Flush(true);
             }
-            File.Move(temporary, fullPath, true);
+            File.Move(temporary, fullPath, overwrite);
         }
         finally
         {
@@ -36,14 +43,23 @@ public static class ProfileScanReceiptStore
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         try
         {
-            JsonNode document = JsonNode.Parse(File.ReadAllText(path)) ?? throw new ProfileScanReceiptException("The profile scan receipt is empty.");
+            using FileStream stream = File.OpenRead(path);
+            if (path.EndsWith(".json.gz", StringComparison.OrdinalIgnoreCase))
+            {
+                using GZipStream compressed = new(stream, CompressionMode.Decompress);
+                ProfileScanReceipt current = JsonSerializer.Deserialize<ProfileScanReceipt>(compressed, Compact) ?? throw new ProfileScanReceiptException("The profile scan receipt is empty.");
+                Validate(current);
+                return current;
+            }
+            using StreamReader legacy = new(stream);
+            JsonNode document = JsonNode.Parse(legacy.ReadToEnd()) ?? throw new ProfileScanReceiptException("The profile scan receipt is empty.");
             if (document["schemaVersion"]?.GetValue<int>() == 1) MigrateSchemaOne(document);
             MigrateArchiveXlFailureKinds(document);
             ProfileScanReceipt receipt = document.Deserialize<ProfileScanReceipt>(Options) ?? throw new ProfileScanReceiptException("The profile scan receipt is empty.");
             Validate(receipt);
             return receipt;
         }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException or InvalidDataException)
         {
             throw new ProfileScanReceiptException("The profile scan receipt is invalid.", exception);
         }

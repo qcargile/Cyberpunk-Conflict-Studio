@@ -16,8 +16,15 @@ public static class Mo2ArchiveWriteTargetResolver
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mo2Root);
         Mo2ArchiveWriteTarget fallback = Resolve(mo2Root);
+        if (evidence?.Mo2ProfilePath is { } profile)
+        {
+            (string? reason, bool unknown) = Mo2ProfileArchiveOrder.MappingStatus(Mo2InstancePathResolver.Resolve(mo2Root));
+            if (evidence.UsesMo2ProfileMapping == true) return ResolveProfile(mo2Root, profile);
+            if (reason is null) return fallback with { WriteBlockedReason = "The MO2 profile mapping changed. Scan again to confirm the save destination." };
+            if (unknown && evidence.InactiveSources.Length > 0) return fallback with { WriteBlockedReason = reason };
+            return fallback;
+        }
         if (evidence?.SourcePath is not null && Mo2ProfileArchiveOrder.ResolveOverride(mo2Root, evidence.SourcePath) is string profileOrderPath) return fallback with { ModlistPath = profileOrderPath, Provider = "Profile archive order", WriteBlockedReason = Mo2ProfileArchiveOrder.MappingBlockedReason(mo2Root) };
-        if (evidence is { Kind: ArchiveOrderEvidenceKind.ManagedModlist, SourcePath: not null } && File.Exists(evidence.SourcePath)) return new Mo2ArchiveWriteTarget(Path.GetFullPath(evidence.SourcePath), evidence.Provider ?? "Active provider", ModManagerKind.Mo2, null, fallback.WriteBlockedReason, GameRoot: fallback.GameRoot, CrossManagerContextPath: fallback.CrossManagerContextPath);
         return fallback;
     }
 
@@ -32,7 +39,7 @@ public static class VortexArchiveWriteTargetResolver
         ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
         ArgumentNullException.ThrowIfNull(context);
         string path = Path.Combine(context.GameRoot, "archive", "pc", "mod", "modlist.txt");
-        string? blocked = context.DeploymentFresh ? null : "Deploy the active Vortex profile before applying an archive order.";
+        string? blocked = context.DeploymentFresh ? null : VortexArchiveProfileScanner.DeploymentIssue(context);
         return new Mo2ArchiveWriteTarget(path, "Vortex", ModManagerKind.Vortex, Path.GetFullPath(contextPath), blocked, context.ContextId, context.ProfileId);
     }
 }

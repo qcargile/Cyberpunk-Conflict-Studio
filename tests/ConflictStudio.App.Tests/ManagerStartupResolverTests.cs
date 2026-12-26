@@ -8,6 +8,57 @@ namespace ConflictStudio.App.Tests;
 public sealed class ManagerStartupResolverTests
 {
     [TestMethod]
+    public void MissingProfileDoesNotConsumeAnotherSelector()
+    {
+        foreach (string[] arguments in new[] { new[] { "app.exe", "--profile" }, ["app.exe", "--profile", "--root", "C:\\MO2"] })
+        {
+            ArgumentException error = Assert.ThrowsExactly<ArgumentException>(() => ApplicationLaunchOptions.Parse(arguments));
+            StringAssert.Contains(error.Message, "--manager mo2 --profile current");
+        }
+    }
+
+    [TestMethod]
+    public void PastedIniAndLaunchUseTheConfiguredUtf8ProfileAndRejectOtherInstances()
+    {
+        string root = Directory.CreateTempSubdirectory("studio-instance-").FullName;
+        try
+        {
+            string first = Path.Combine(root, "AppData", "Local", "ModOrganizer", "Cyberpunk");
+            string other = Path.Combine(root, "Portable");
+            foreach (string instance in new[] { first, other })
+            {
+                Directory.CreateDirectory(Path.Combine(instance, "data", "mods", "Alpha"));
+                foreach (string name in new[] { "Other", "Café" })
+                {
+                    string folder = Directory.CreateDirectory(Path.Combine(instance, "data", "custom", name)).FullName;
+                    File.WriteAllText(Path.Combine(folder, "modlist.txt"), "+Alpha\n");
+                }
+                File.WriteAllText(Path.Combine(instance, "ModOrganizer.ini"), """
+                    selected_profile=@ByteArray(Caf\xc3\xa9)
+                    base_directory="data"
+                    profiles_directory=%BASE_DIR%/custom
+                    Cyberpunk%202077%20Support%20Plugin\reverse_archive_load_order=true
+                    """);
+            }
+            string ini = Path.Combine(first, "ModOrganizer.ini");
+            Mo2ProfileWorkspaceViewModel workspace = new();
+            workspace.Discover(ini);
+            Mo2Profile current = workspace.SelectedProfile!;
+            Assert.AreEqual("Café", current.Name);
+            Assert.IsTrue(Mo2InstancePathResolver.Resolve(first).ReversesArchiveOrder);
+            ManagerStartupSelection? selection = ManagerStartupResolver.ResolveMo2(new("mo2", ini, "current", null), other, Path.Combine(other, "app.exe"), new(other, "Other"));
+            Assert.AreEqual(first, selection?.Root);
+            Assert.AreEqual(current.Name, selection?.ProfileName);
+            Assert.AreEqual(current.Name, Mo2ArchiveProfileScanner.ScanInstance(ini, current.ModlistPath).ProfileName);
+            Assert.ThrowsExactly<ArchiveOrderException>(() => ProfileScanCoordinator.Scan(other, current, DateTimeOffset.UtcNow));
+            Assert.ThrowsExactly<ArchiveOrderException>(() => ProfileScanCoordinator.Scan(first, current with { Name = "Other" }, DateTimeOffset.UtcNow));
+            Assert.ThrowsExactly<ArchiveOrderException>(() => Mo2ArchiveProfileScanner.ScanInstance(other, current.ModlistPath));
+            Assert.ThrowsExactly<ArchiveOrderException>(() => Mo2ArchiveWriteTargetResolver.ResolveProfile(other, current.ModlistPath));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
     public void ExplicitInvalidMo2RootDoesNotFallThroughToWorkingDirectory()
     {
         string root = Path.Combine(Path.GetTempPath(), "conflict-studio-startup-explicit-invalid-" + Guid.NewGuid().ToString("N"));

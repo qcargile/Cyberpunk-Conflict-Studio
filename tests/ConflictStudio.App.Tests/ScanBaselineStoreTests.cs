@@ -22,7 +22,7 @@ public sealed class ScanBaselineStoreTests
 
             Assert.AreEqual(ScanBaselineState.Available, loaded.State);
             Assert.AreEqual(pinned.ScannedAtUtc, loaded.Receipt?.ScannedAtUtc);
-            Assert.AreEqual(2, Directory.EnumerateFiles(root, "scan-*.json").Count());
+            Assert.AreEqual(2, Directory.EnumerateFiles(root, "scan-*.json.gz").Count());
             store.Clear();
             Assert.AreEqual(ScanBaselineState.Missing, store.Load(pinned).State);
         }

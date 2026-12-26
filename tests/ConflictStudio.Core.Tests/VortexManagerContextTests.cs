@@ -8,6 +8,18 @@ namespace ConflictStudio.Core.Tests;
 public sealed class VortexManagerContextTests
 {
     [TestMethod]
+    public void ContextIdMatchesVortexBridgeUnicodeAndEscaping()
+    {
+        VortexManagerContext context = new(1, "", DateTimeOffset.UtcNow, "p", "V🌃\u3000\u00a0\u000b\\u1234", @"D:\Game", @"D:\Stage", true,
+            [new("b", "夜", @"D:\Stage\b", 1), new("a", "夜", @"D:\Stage\a", 0)],
+            new() { ["z.archive"] = "b", ["a.archive"] = "a" }, ["z.archive", "a.archive"], null,
+            DeploymentInventoryComplete: true, DeploymentFileCount: 2, RelevantDeploymentFileCount: 2);
+        const string bridgeId = "b597b2537f73378907c69171c9c4f2ad13aae4a26b2b2bf14bdd7a310c077ef9";
+        Assert.AreEqual(bridgeId, VortexManagerContextStore.ComputeContextId(context));
+        Assert.AreNotEqual(bridgeId, VortexManagerContextStore.ComputeContextId(context with { ProfileName = context.ProfileName.Replace("\\u1234", "\u1234", StringComparison.Ordinal) }));
+    }
+
+    [TestMethod]
     public void CompleteDeploymentMapTreatsAbsentPathsAsGameFilesOnly()
     {
         Dictionary<string, string> winners = new(StringComparer.OrdinalIgnoreCase);

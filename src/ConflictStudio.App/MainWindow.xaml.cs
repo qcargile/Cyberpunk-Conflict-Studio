@@ -17,7 +17,6 @@ public partial class MainWindow : Window, IDisposable
 {
     private static readonly JsonSerializerOptions EvidenceJsonOptions = new() { WriteIndented = true };
     private readonly ArchiveOrderWorkspaceViewModel _workspace = new();
-    private readonly Mo2ProfileWorkspaceViewModel _profiles = new();
     private readonly DiagnosticLog _diagnostics;
     private readonly WorkspacePreferenceStore _preferences;
     private readonly string _defaultVortexContextPath;
@@ -25,7 +24,6 @@ public partial class MainWindow : Window, IDisposable
     private readonly ArchiveConflictTreeViewModel _archiveTree = new();
     private readonly List<DiagnosticAction> _sessionActions = [];
     private ModManagerKind _managerKind = ModManagerKind.Mo2;
-    private string? _vortexContextPath;
     private ProfileScanReceipt? _receipt;
     private ConflictWorkItem[] _workItems = [];
     private SourceFileLocations? _sourceFileLocations;
@@ -44,11 +42,13 @@ public partial class MainWindow : Window, IDisposable
     private ArchiveOrderProblemLane _orderProblemLane;
     private bool _syncingArchiveSelection;
     private bool _restoringWorkspace;
-    private readonly DispatcherTimer _archiveFilterTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private readonly DispatcherTimer _archiveFilterTimer = new() { Interval = TimeSpan.FromMilliseconds(120) };
     private int _archiveFilterRevision;
     private ResourceProvider[] _archiveRelationshipResources = [];
     private ResourceProvider[] _archivePreviewResources = [];
     private ArchiveRailItem[] _archiveRailItems = [];
+    private ArchiveRailItem[] _archiveMatches = [];
+    private bool _restoringArchiveFind;
     private string[] _selectedArchiveNames = [];
     private ScrollViewer? _loadOrderScrollViewer;
     private ScrollViewer? _conflictScrollViewer;
@@ -98,26 +98,14 @@ public partial class MainWindow : Window, IDisposable
         OpenSelectedArchiveButton.IsEnabled = false;
         HistoricalDiagnosticsTextBox.Text = _diagnostics.ReadRecent();
         Loaded += RestoreWorkspacePreference;
+        InitializeShell();
     }
 
-    private async void ApplyClicked(object sender, RoutedEventArgs e)
-    {
-        if (RejectArchiveMutationWhileBusy("archive-apply")) return;
-        SetArchiveOperationLocked(true);
-        try
-        {
-            ErrorTextBlock.Visibility = Visibility.Collapsed;
-            RecordAction("archive-apply", "started", "Applying the previewed order");
-            await Task.Run(_workspace.ApplyOrder);
-            RecordAction("archive-apply", "completed", "Order written, verified, and backed up");
-            await ScanSelectedProfileAsync(true, true);
-        }
-        catch (Exception exception) { ShowError("archive-apply", exception); }
-        finally { SetArchiveOperationLocked(false); }
-    }
+    private async void ApplyClicked(object sender, RoutedEventArgs e) => await RunArchiveChangeAsync(false);
 
     private async void DiscoverProfilesClicked(object sender, RoutedEventArgs e)
     {
+        if (_scanLocked || _archiveOperationLocked) return;
         try
         {
             ErrorTextBlock.Visibility = Visibility.Collapsed;
@@ -136,18 +124,14 @@ public partial class MainWindow : Window, IDisposable
                     RecordAction("profile-discovery", "cancelled", "Folder selection cancelled");
                     return;
                 }
-                string gameRoot = Path.GetFullPath(gamePicker.FolderName);
-                if (!File.Exists(Path.Combine(gameRoot, "bin", "x64", "Cyberpunk2077.exe")) && !Directory.Exists(Path.Combine(gameRoot, "archive", "pc", "content"))) throw new DirectoryNotFoundException("Choose the Cyberpunk 2077 installation folder.");
-                Mo2RootTextBox.Text = gameRoot;
-                ManualProfileOption option = new("Deployed game", gameRoot);
-                ProfileComboBox.ItemsSource = new[] { option };
-                ProfileComboBox.SelectedItem = option;
-                WorkspaceStatusTextBlock.Text = "Deployed Cyberpunk files selected.";
-                RecordAction("profile-discovery", "completed", gameRoot);
+                Mo2RootTextBox.Text = gamePicker.FolderName;
+                if (!TryStageGame()) throw new DirectoryNotFoundException("Choose the Cyberpunk 2077 installation folder.");
+                RecordAction("profile-discovery", "completed", gamePicker.FolderName);
+                if (_receipt is null) await ScanSelectedProfileAsync();
                 return;
             }
             RecordAction("profile-discovery", "started", "Opening the MO2 folder picker");
-            OpenFolderDialog picker = new() { Title = "Choose the Mod Organizer 2 installation folder", Multiselect = false };
+            OpenFolderDialog picker = new() { Title = "Choose the MO2 instance folder containing ModOrganizer.ini", Multiselect = false };
             if (Directory.Exists(Mo2RootTextBox.Text)) picker.InitialDirectory = Mo2RootTextBox.Text;
             if (picker.ShowDialog(this) != true)
             {
@@ -155,84 +139,103 @@ public partial class MainWindow : Window, IDisposable
                 return;
             }
             Mo2RootTextBox.Text = picker.FolderName;
-            _profiles.Discover(Mo2RootTextBox.Text);
-            ProfileComboBox.ItemsSource = _profiles.Profiles;
-            WorkspaceStatusTextBlock.Text = $"Found {_profiles.Profiles.Count} profile{(_profiles.Profiles.Count == 1 ? string.Empty : "s")}.";
-            ProfileComboBox.SelectedItem = _profiles.SelectedProfile;
-            RecordAction("profile-discovery", "completed", $"Found {_profiles.Profiles.Count} profiles");
+            if (DiscoverMo2Location(picker.FolderName) && _receipt is null) await ScanSelectedProfileAsync();
         }
         catch (Exception exception) { ShowError("profile-discovery", exception); }
     }
 
-    private async void ProfileSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private string? _pendingMo2Profile;
+
+    private bool DiscoverMo2Location(string location)
     {
-        if (ProfileComboBox.SelectedItem is VortexProfileOption vortex)
+        if (string.IsNullOrWhiteSpace(location))
         {
-            InvalidateReceipt();
-            _managerKind = ModManagerKind.Vortex;
-            _vortexContextPath = vortex.ContextPath;
-            ProfileBadgeTextBlock.Text = vortex.Name.ToUpperInvariant();
-            WorkspaceStatusTextBlock.Text = "Vortex profile selected. Preparing the conflict scan…";
-            if (!_restoringWorkspace) await ScanSelectedProfileAsync();
-            return;
+            WorkspaceStatusTextBlock.Text = "Browse to the MO2 instance folder or paste the path to ModOrganizer.ini and select Scan.";
+            return false;
         }
-        if (ProfileComboBox.SelectedItem is ManualProfileOption manual)
+        Mo2ProfileWorkspaceViewModel workspace = new();
+        workspace.Discover(Mo2InstancePathResolver.Resolve(location), Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "ConflictStudio.exe"), _pendingMo2Profile, _preferences.Load());
+        return BindMo2Profiles(workspace);
+    }
+
+    private bool BindMo2Profiles(Mo2ProfileWorkspaceViewModel workspace)
+    {
+        bool wasRestoring = _restoringWorkspace;
+        _restoringWorkspace = true;
+        try
         {
-            InvalidateReceipt();
-            _managerKind = ModManagerKind.Manual;
-            ProfileBadgeTextBlock.Text = manual.Name.ToUpperInvariant();
-            WorkspaceStatusTextBlock.Text = "Deployed game files selected. Preparing the conflict scan…";
-            _preferences.TrySave(new WorkspacePreference(manual.GameRoot, manual.Name, ModManagerKind.Manual));
-            if (!_restoringWorkspace) await ScanSelectedProfileAsync();
-            return;
+            SelectManagerMode(ModManagerKind.Mo2);
+            Mo2RootTextBox.Text = workspace.Root!;
+            ProfileComboBox.ItemsSource = workspace.Profiles;
+            ProfileComboBox.SelectedItem = workspace.SelectedProfile;
+            RecordAction("profile-discovery", "completed", $"Found {workspace.Profiles.Count} profiles");
+            if (workspace.SelectedProfile is not null)
+            {
+                WorkspaceStatusTextBlock.Text = "Select Scan to check this profile.";
+                return true;
+            }
+            SetSelectorVisible(true);
+            WorkspaceStatusTextBlock.Text = workspace.Profiles.Count == 0
+                ? "No profiles with modlist.txt were found. Check MO2 Settings > Paths or choose a different instance."
+                : workspace.RequestedProfile is not null
+                    ? $"Profile '{workspace.RequestedProfile}' was not found. Select a profile from this instance."
+                    : "Select the MO2 profile you want to scan.";
+            return false;
         }
-        if (ProfileComboBox.SelectedItem is not Mo2Profile profile) return;
-        InvalidateReceipt();
-        ProfileBadgeTextBlock.Text = profile.Name.ToUpperInvariant();
-        WorkspaceStatusTextBlock.Text = "Profile selected. Preparing the conflict scan…";
-        if (Directory.Exists(Mo2RootTextBox.Text) && !_preferences.TrySave(new WorkspacePreference(Mo2RootTextBox.Text, profile.Name))) FooterStatusTextBlock.Text = "Profile selected, but this choice could not be saved for next time.";
-        if (!_restoringWorkspace && Directory.Exists(Mo2RootTextBox.Text)) await ScanSelectedProfileAsync();
+        finally
+        {
+            _restoringWorkspace = wasRestoring;
+            UpdateSelection();
+        }
+    }
+
+    private void ProfileSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ProfileComboBox.SelectedItem is Mo2Profile) _pendingMo2Profile = null;
+        if (_restoringWorkspace || _scanLocked || _archiveOperationLocked) return;
+        if (ProfileComboBox.SelectedItem is not null)
+            WorkspaceStatusTextBlock.Text = HasStagedChanges ? "Select Scan to switch profiles. Your current results stay open until the scan succeeds." : "Ready to scan.";
+        UpdateSelection();
     }
 
     private void Mo2RootChanged(object sender, TextChangedEventArgs e)
     {
-        if (!_scanLocked) InvalidateReceipt();
+        if (ProfileComboBox is null) return;
+        ProfileComboBox.ItemsSource = null;
+        UpdateSelection();
     }
 
     private async void ManagerModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncingManagerMode) return;
+        if (_syncingManagerMode || _scanLocked || _archiveOperationLocked) return;
         if (ManagerModeComboBox?.SelectedItem is not ComboBoxItem item || item.Tag is not string value || !Enum.TryParse(value, true, out ModManagerKind kind)) return;
-        _managerKind = kind;
         if (ManagerLocationLabel is null || ProfileComboBox is null) return;
-        ManagerLocationLabel.Text = kind switch { ModManagerKind.Vortex => "Vortex profile information", ModManagerKind.Manual => "Cyberpunk installation", _ => "MO2 installation" };
-        InvalidateReceipt();
+        SelectManagerMode(kind);
         ProfileComboBox.ItemsSource = null;
+        WorkspacePreference? saved = _preferences.Load();
         if (kind == ModManagerKind.Vortex)
         {
-            WorkspacePreference? preference = _preferences.Load();
-            _vortexContextPath = preference?.ManagerKind == ModManagerKind.Vortex && !string.IsNullOrWhiteSpace(preference.ContextPath)
-                ? preference.ContextPath : _vortexContextPath ?? DefaultVortexContextPath;
-            Mo2RootTextBox.Text = _vortexContextPath;
-            FindProfilesButton.Content = "Connect";
-            await ScanSelectedProfileAsync();
-        }
-        else if (kind == ModManagerKind.Manual && !string.IsNullOrWhiteSpace(Mo2RootTextBox.Text) && (Directory.Exists(Path.Combine(Mo2RootTextBox.Text, "archive", "pc", "content")) || File.Exists(Path.Combine(Mo2RootTextBox.Text, "bin", "x64", "Cyberpunk2077.exe"))))
-        {
-            FindProfilesButton.Content = "Browse";
-            ManualProfileOption option = new("Deployed game", Path.GetFullPath(Mo2RootTextBox.Text));
-            ProfileComboBox.ItemsSource = new[] { option };
-            ProfileComboBox.SelectedItem = option;
+            Mo2RootTextBox.Text = saved?.ManagerKind == kind ? saved.ContextPath ?? DefaultVortexContextPath : DefaultVortexContextPath;
+            WorkspaceStatusTextBlock.Text = "Open Vortex with Cyberpunk 2077 active, then connect.";
+            if (_receipt is null) await ScanSelectedProfileAsync();
         }
         else
         {
-            FindProfilesButton.Content = "Browse";
-            WorkspaceStatusTextBlock.Text = kind == ModManagerKind.Manual ? "Choose the Cyberpunk installation folder." : "Choose or launch from an MO2 installation.";
+            if (saved?.ManagerKind == kind && string.IsNullOrWhiteSpace(Mo2RootTextBox.Text)) Mo2RootTextBox.Text = saved.Mo2Root;
+            if (kind == ModManagerKind.Manual && TryStageGame()) return;
+            if (!Directory.Exists(Mo2RootTextBox.Text) && !string.Equals(Path.GetFileName(Mo2RootTextBox.Text), "ModOrganizer.ini", StringComparison.OrdinalIgnoreCase))
+                Mo2RootTextBox.Clear();
+            WorkspaceStatusTextBlock.Text = kind == ModManagerKind.Manual ? "Choose the Cyberpunk installation folder." : "Choose the MO2 instance folder or paste its ModOrganizer.ini path.";
         }
+        UpdateSelection();
     }
 
     private async void RestoreWorkspacePreference(object sender, RoutedEventArgs e)
-        => await RestoreWorkspaceAsync();
+    {
+        Loaded -= RestoreWorkspacePreference;
+        if (_scanLocked || _receipt is not null || !string.IsNullOrWhiteSpace(Mo2RootTextBox.Text)) return;
+        await RestoreWorkspaceAsync();
+    }
 
     private async Task RestoreWorkspaceAsync(ApplicationLaunchOptions? launchOptions = null)
     {
@@ -247,121 +250,56 @@ public partial class MainWindow : Window, IDisposable
             {
                 _restoringWorkspace = true;
                 SelectManagerMode(ModManagerKind.Vortex);
-                _vortexContextPath = options.VortexContext ?? preference?.ContextPath ?? DefaultVortexContextPath;
-                Mo2RootTextBox.Text = _vortexContextPath;
+                Mo2RootTextBox.Text = options.VortexContext ?? preference?.ContextPath ?? DefaultVortexContextPath;
                 FindProfilesButton.Content = "Connect";
                 _restoringWorkspace = false;
                 await ScanSelectedProfileAsync();
                 return;
             }
-            ManagerStartupSelection? selection = string.Equals(options.Manager, "manual", StringComparison.OrdinalIgnoreCase)
-                    ? ManagerStartupResolver.ResolveManual(options, preference)
-                    : ManagerStartupResolver.ResolveMo2(options, Environment.CurrentDirectory, Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "ConflictStudio.exe"), preference)
-                        ?? ManagerStartupResolver.ResolveManual(options, preference);
-            if (selection is null && options.Manager is null && File.Exists(DefaultVortexContextPath))
+            Mo2ProfileWorkspaceViewModel startup = new();
+            _pendingMo2Profile = options.Manager is null || string.Equals(options.Manager, "mo2", StringComparison.OrdinalIgnoreCase) ? options.Profile : null;
+            ManagerStartupResolver.ResolveMo2(options, Environment.CurrentDirectory, Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "ConflictStudio.exe"), preference, startup);
+            if (startup.Root is not null)
             {
-                SelectManagerMode(ModManagerKind.Vortex);
-                Mo2RootTextBox.Text = DefaultVortexContextPath;
-                FindProfilesButton.Content = "Connect";
-                await ScanSelectedProfileAsync();
+                if (BindMo2Profiles(startup)) await ScanSelectedProfileAsync();
                 return;
             }
-            if (selection is null) return;
-            _restoringWorkspace = true;
-            if (selection.ManagerKind == ModManagerKind.Manual)
+            if (options.Manager is null && options.Profile is not null || string.Equals(options.Manager, "mo2", StringComparison.OrdinalIgnoreCase)
+                || options.Manager is null && options.Root is null && preference?.ManagerKind == ModManagerKind.Mo2)
             {
-                SelectManagerMode(ModManagerKind.Manual);
-                Mo2RootTextBox.Text = selection.Root;
-                ManualProfileOption option = new(selection.ProfileName, selection.Root);
-                ProfileComboBox.ItemsSource = new[] { option };
-                ProfileComboBox.SelectedItem = option;
-                _restoringWorkspace = false;
-                await ScanSelectedProfileAsync();
+                SelectManagerMode(ModManagerKind.Mo2);
+                Mo2RootTextBox.Text = options.Root ?? (preference?.ManagerKind == ModManagerKind.Mo2 ? preference.Mo2Root : string.Empty);
+                WorkspaceStatusTextBlock.Text = "Choose your MO2 instance folder or paste the path to ModOrganizer.ini and select Scan.";
+                SetSelectorVisible(true);
                 return;
             }
-            SelectManagerMode(ModManagerKind.Mo2);
+            ManagerStartupSelection? selection = ManagerStartupResolver.ResolveManual(options, preference);
+            if (selection is null)
+            {
+                if (options.Root is not null || options.Manager is not null || preference is not null)
+                {
+                    if (preference?.ManagerKind == ModManagerKind.Manual || string.Equals(options.Manager, "manual", StringComparison.OrdinalIgnoreCase))
+                        SelectManagerMode(ModManagerKind.Manual);
+                    Mo2RootTextBox.Text = options.Root ?? preference?.Mo2Root ?? "";
+                    WorkspaceStatusTextBlock.Text = "That installation wasn't found. Choose the current location.";
+                    SetSelectorVisible(true);
+                }
+                return;
+            }
+            SelectManagerMode(ModManagerKind.Manual);
             Mo2RootTextBox.Text = selection.Root;
-            _profiles.Discover(selection.Root);
-            ProfileComboBox.ItemsSource = _profiles.Profiles;
-            ProfileComboBox.SelectedItem = _profiles.Profiles.FirstOrDefault(value => value.Name == selection.ProfileName) ?? (_profiles.Profiles.Count > 0 ? _profiles.Profiles[0] : null);
-            _restoringWorkspace = false;
-            if (ProfileComboBox.SelectedItem is Mo2Profile) await ScanSelectedProfileAsync();
+            if (TryStageGame()) await ScanSelectedProfileAsync();
         }
-        catch (Exception exception) { ShowError("workspace-restore", exception); }
+        catch (Exception exception)
+        {
+            SetSelectorVisible(true);
+            ShowError("workspace-restore", exception);
+        }
         finally { _restoringWorkspace = false; }
     }
 
     private async void UnifiedScanClicked(object sender, RoutedEventArgs e) => await ScanSelectedProfileAsync();
 
-    private async Task ScanSelectedProfileAsync(bool preserveArchiveUndo = false, bool throwOnFailure = false)
-    {
-        if (_scanLocked || _archiveOperationLocked && !throwOnFailure)
-        {
-            RecordAction("profile-scan", "blocked", "Another workspace operation is running");
-            WorkspaceStatusTextBlock.Text = "Wait for the current operation to finish.";
-            return;
-        }
-        CancellationTokenSource cancellation = new();
-        _scanCancellation = cancellation;
-        SetScanLocked(true);
-        try
-        {
-            ErrorTextBlock.Visibility = Visibility.Collapsed;
-            string profileName = _managerKind == ModManagerKind.Vortex ? "Active Vortex profile" : SelectedProfileName();
-            RecordAction("profile-scan", "started", profileName);
-            ExportButton.IsEnabled = false;
-            WorkspaceStatusTextBlock.Text = "Scanning the current profile…";
-            Progress<ScanProgress> progress = new(UpdateProgress);
-            ProfileScanReceipt receipt;
-            if (_managerKind == ModManagerKind.Vortex)
-            {
-                string contextPath = Path.GetFullPath(string.IsNullOrWhiteSpace(Mo2RootTextBox.Text) ? _vortexContextPath ?? DefaultVortexContextPath : Mo2RootTextBox.Text);
-                WorkspaceStatusTextBlock.Text = "Requesting the active Vortex profile…";
-                await RefreshVortexContextAsync(contextPath, cancellation.Token);
-                _vortexContextPath = contextPath;
-                bool wasRestoring = _restoringWorkspace;
-                _restoringWorkspace = true;
-                try { LoadVortexContext(contextPath); }
-                finally { _restoringWorkspace = wasRestoring; }
-                WorkspaceStatusTextBlock.Text = "Scanning the current profile…";
-                receipt = await Task.Run(() => ProfileScanCoordinator.ScanVortex(contextPath, DateTimeOffset.UtcNow, progress, cancellation.Token));
-                LoadReceipt(receipt, contextPath, ProfileComboBox.SelectedItem ?? throw new InvalidOperationException("Select a Vortex profile first."), preserveArchiveUndo);
-            }
-            else if (_managerKind == ModManagerKind.Manual)
-            {
-                ManualProfileOption manual = ProfileComboBox.SelectedItem as ManualProfileOption ?? throw new InvalidOperationException("Choose the Cyberpunk installation folder first.");
-                receipt = await Task.Run(() => ProfileScanCoordinator.ScanManual(manual.GameRoot, DateTimeOffset.UtcNow, progress, cancellation.Token));
-                LoadReceipt(receipt, manual.GameRoot, manual, preserveArchiveUndo);
-            }
-            else
-            {
-                Mo2Profile profile = SelectedProfile();
-                string mo2Root = Mo2RootTextBox.Text;
-                receipt = await Task.Run(() => ProfileScanCoordinator.Scan(mo2Root, profile, DateTimeOffset.UtcNow, progress, cancellation.Token));
-                LoadReceipt(receipt, mo2Root, profile, preserveArchiveUndo);
-            }
-            RecordAction("profile-scan", "completed", $"{receipt.ResourceConflicts.Length:N0} archive conflicts; {CodeCaseWorkspace.Counts(CodeWorkItems()).NeedsDecision:N0} code decisions");
-            CompleteScanPresentation();
-        }
-        catch (OperationCanceledException)
-        {
-            WorkspaceStatusTextBlock.Text = "Scan cancelled. No incomplete scan results were saved.";
-            FooterStatusTextBlock.Text = "Cancelled";
-            RecordAction("profile-scan", "cancelled", "No partial receipt was saved");
-        }
-        catch (Exception exception)
-        {
-            if (throwOnFailure) throw;
-            InvalidateMixedManagerReceiptAndShowScanError(exception);
-        }
-        finally
-        {
-            if (ReferenceEquals(_scanCancellation, cancellation)) _scanCancellation = null;
-            cancellation.Dispose();
-            SetScanLocked(false);
-            ExportButton.IsEnabled = _receipt is not null && !_historyBusy && _noteSaveTask.IsCompleted;
-        }
-    }
 
     private void CancelScanClicked(object sender, RoutedEventArgs e)
     {
@@ -374,6 +312,57 @@ public partial class MainWindow : Window, IDisposable
         _scanCancellation.Cancel();
     }
 
+    private void OpenInvestigation(string status, string? provider = null, ConflictWorkItem? item = null)
+    {
+        if (_receipt is null) return;
+        NavigateTo(InvestigateTab);
+        bool restoring = _restoringView;
+        _restoringView = true;
+        try
+        {
+            QueueSearchTextBox.Clear();
+            string area = item?.Surface == ConflictSurface.Diagnostic ? "Diagnostic" : status is "Diagnostic" or "VirtualFile" ? status : "All";
+            SelectTag(QueueViewComboBox, item is not null || area != "All" ? "All" : status);
+            SelectTag(QueueSurfaceComboBox, area);
+            QueueProviderComboBox.SelectedItem = QueueProviderComboBox.Items.Cast<string>().FirstOrDefault(value => string.Equals(value, provider, StringComparison.OrdinalIgnoreCase)) ?? "All mods";
+            QueueOtherProviderComboBox.SelectedIndex = 0;
+        }
+        finally { _restoringView = restoring; }
+        ApplyQueueFilter();
+        if (item is not null)
+        {
+            WorkQueueDataGrid.SelectedItem = WorkQueueDataGrid.Items.Cast<ConflictWorkItem>().FirstOrDefault(row =>
+                row.Surface == item.Surface && row.Target == item.Target && row.EvidenceSha256 == item.EvidenceSha256);
+        }
+        if (WorkQueueDataGrid.SelectedItem is ConflictWorkItem selected) WorkQueueDataGrid.ScrollIntoView(selected);
+        ScheduleViewSave();
+    }
+
+    private void FindingScopeClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string status }) OpenInvestigation(status);
+    }
+
+    private void InspectModClicked(object sender, RoutedEventArgs e)
+    {
+        if (SelectedProviderComboBox.SelectedItem is string provider) ShowMod(provider);
+    }
+
+    private void ClearFindingFiltersClicked(object sender, RoutedEventArgs e) => OpenInvestigation("Actionable");
+
+    private void ClearFindingFieldClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string field }) return;
+        if (FindName(field) is TextBox search) search.Clear();
+        else if (FindName(field) is ComboBox filter) filter.SelectedIndex = 0;
+    }
+
+    private void TechnicalDetailsExpanded(object sender, RoutedEventArgs e)
+    {
+        ConflictWorkItem[] items = WorkQueueDataGrid.SelectedItems.Cast<ConflictWorkItem>().ToArray();
+        ExpertEvidenceTextBox.Text = items.Length == 1 ? ExactEvidence(items[0]) : string.Join(Environment.NewLine + Environment.NewLine, items.Select(item => item.Target + Environment.NewLine + ExactEvidence(item)));
+    }
+
     private void QueueFilterChanged(object sender, EventArgs e)
     {
         if (_restoringView) return;
@@ -381,11 +370,21 @@ public partial class MainWindow : Window, IDisposable
         ScheduleViewSave();
     }
 
-    private void QueueSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void QueueSelectionChanged(object sender, SelectionChangedEventArgs e) => PresentSelection();
+
+    private void PresentSelection()
     {
+        _draftKey = null;
         UpdateFindingNavigation();
         Dispatcher.BeginInvoke(ConnectStyledScrollbars, DispatcherPriority.Loaded);
         ConflictWorkItem[] selected = WorkQueueDataGrid.SelectedItems.Cast<ConflictWorkItem>().ToArray();
+        CodeCaseDetailScrollViewer.ScrollToTop();
+        ExpertEvidenceTextBox.Clear();
+        CopyNextStepButton.IsEnabled = ShowTechnicalEvidenceButton.IsEnabled = selected.Length > 0;
+        InspectModButton.IsEnabled = OpenContributingModButton.IsEnabled = selected.Any(row => row.Providers.Length > 0);
+        ReviewPanel.Visibility = selected.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ReviewHeadingTextBlock.Text = selected.Length > 1 ? $"Review {selected.Length:N0} selected findings together" : "Review outcome and optional note";
+        FindingCountTextBlock.Text = $"{WorkQueueDataGrid.Items.Count:N0} shown · {selected.Length:N0} selected";
         ViewCodeButton.IsEnabled = selected.Length == 1 && selected[0].Comparisons.Length > 0;
         ViewCodeButton.ToolTip = selected.Length != 1 ? "Select one finding to view its supporting code." : ViewCodeButton.IsEnabled
             ? "Compare the exact operations supporting this finding."
@@ -396,6 +395,7 @@ public partial class MainWindow : Window, IDisposable
         if (selected.Length == 0)
         {
             PresentReviewContext(selected);
+            UpdateReviewActions();
             SelectedClassificationTextBlock.Text = "Select a case";
             SelectedTargetTextBlock.Text = "Select a row to see details";
             SelectedMeaningTextBlock.Text = string.Empty;
@@ -417,14 +417,13 @@ public partial class MainWindow : Window, IDisposable
             ReopenButton.IsEnabled = false;
             return;
         }
-        SaveReviewButton.IsEnabled = !_historyBusy && _noteSaveTask.IsCompleted && selected.All(value => value.Classification != EvidenceClassification.Unresolved);
         int reopenableCount = selected.Count(IsReviewed);
         ReopenButton.IsEnabled = reopenableCount > 0;
         if (selected.Length > 1)
         {
             PresentReviewContext(selected);
             string[] providers = selected.SelectMany(value => value.Providers).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToArray();
-            SelectedClassificationTextBlock.Text = "MULTIPLE CASES";
+            SelectedClassificationTextBlock.Text = "Multiple findings";
             SelectedTargetTextBlock.Text = $"{selected.Length:N0} cases selected";
             SelectedMeaningTextBlock.Text = "The selected items may describe different kinds of overlap and need different decisions.";
             SelectedSummaryTextBlock.Text = string.Join(" · ", selected.GroupBy(value => value.ClassificationLabel).OrderBy(value => value.Key, StringComparer.OrdinalIgnoreCase).Select(value => $"{value.Count():N0} {value.Key}"));
@@ -437,11 +436,11 @@ public partial class MainWindow : Window, IDisposable
             ReviewOutcomeComboBox.SelectedIndex = -1;
             SelectedProviderComboBox.ItemsSource = providers;
             SelectedProviderComboBox.SelectedIndex = providers.Length > 0 ? 0 : -1;
-            ExpertEvidenceTextBox.Text = string.Join(Environment.NewLine + Environment.NewLine, selected.Select(value => value.Target + Environment.NewLine + ExactEvidence(value)));
             TechnicalEvidenceExpander.IsExpanded = false;
             CopyEvidenceButton.IsEnabled = true;
             SaveReviewButton.Content = $"Save review ({selected.Length:N0})";
             ReopenButton.Content = reopenableCount == 0 ? "Reopen" : $"Reopen ({reopenableCount:N0})";
+            LoadReviewDraft(selected);
             return;
         }
         ConflictWorkItem item = selected[0];
@@ -464,16 +463,17 @@ public partial class MainWindow : Window, IDisposable
         }
         SelectedProviderComboBox.ItemsSource = item.Providers;
         SelectedProviderComboBox.SelectedIndex = item.Providers.Length > 0 ? 0 : -1;
-        ExpertEvidenceTextBox.Text = ExactEvidence(item);
+        if (TechnicalEvidenceExpander.IsExpanded) ExpertEvidenceTextBox.Text = ExactEvidence(item);
         CopyEvidenceButton.IsEnabled = true;
         SaveReviewButton.Content = "Save review";
         ReopenButton.Content = "Reopen";
         PresentReviewContext(selected);
+        LoadReviewDraft(selected);
     }
 
     private void ReviewClicked(object sender, RoutedEventArgs e)
     {
-        if (_historyBusy || !_noteSaveTask.IsCompleted) return;
+        if (_historyBusy || !_noteSaveTask.IsCompleted || _scanLocked || _archiveOperationLocked || !SaveReviewButton.IsEnabled) return;
         string? outcome = (ReviewOutcomeComboBox.SelectedItem as ComboBoxItem)?.Tag?.ToString();
         if (string.IsNullOrWhiteSpace(outcome))
         {
@@ -483,6 +483,8 @@ public partial class MainWindow : Window, IDisposable
             ReviewOutcomeComboBox.Focus();
             return;
         }
+        string? key = _draftKey;
+        if (!ConfirmBatch($"Record “{outcome}”", WorkQueueDataGrid.SelectedItems.Count) || key != _draftKey || _scanLocked || _archiveOperationLocked) return;
         Execute("review-finding", () =>
         {
             SaveSelectedReviewsAndReload(outcome, ReviewRationaleTextBox.Text);
@@ -491,6 +493,11 @@ public partial class MainWindow : Window, IDisposable
 
     private void ReopenClicked(object sender, RoutedEventArgs e)
     {
+        if (_scanLocked || _archiveOperationLocked || _historyBusy || !_noteSaveTask.IsCompleted || !ReopenButton.IsEnabled) return;
+        string? key = _draftKey;
+        if (key is null || _reviewDrafts.ContainsKey(key)) return;
+        int reviewed = WorkQueueDataGrid.SelectedItems.Cast<ConflictWorkItem>().Count(IsReviewed);
+        if (reviewed == 0 || !ConfirmBatch("Reopen saved reviews", reviewed) || key != _draftKey || _scanLocked || _archiveOperationLocked) return;
         Execute("reopen-finding", () =>
         {
             ReopenSelectedReviewsAndReload();
@@ -501,7 +508,9 @@ public partial class MainWindow : Window, IDisposable
     {
         ConflictWorkItem[] selected = WorkQueueDataGrid.SelectedItems.Cast<ConflictWorkItem>().ToArray();
         EvidenceDecisionBatchResult result = SaveSelectedReviews(outcome, notes);
+        if (_draftKey is not null) _reviewDrafts.Remove(_draftKey);
         ReloadQueue(selected[0]);
+        RefreshOverview();
         WorkspaceStatusTextBlock.Text = result.ChangedCount == 1 ? $"Saved review for {selected[0].Target}" : $"Saved review for {result.ChangedCount:N0} cases";
         return result.ChangedCount;
     }
@@ -511,7 +520,9 @@ public partial class MainWindow : Window, IDisposable
         ConflictWorkItem[] reopenable = WorkQueueDataGrid.SelectedItems.Cast<ConflictWorkItem>().Where(IsReviewed).ToArray();
         if (reopenable.Length == 0) throw new InvalidOperationException("None of the selected cases has a saved review.");
         EvidenceDecisionBatchResult result = ReopenSelectedReviews(reopenable);
+        if (_draftKey is not null) _reviewDrafts.Remove(_draftKey);
         ReloadQueue(reopenable[0]);
+        RefreshOverview();
         WorkspaceStatusTextBlock.Text = result.ChangedCount == 1 ? $"Reopened {reopenable[0].Target}" : $"Reopened {result.ChangedCount:N0} cases";
         return result.ChangedCount;
     }
@@ -538,24 +549,39 @@ public partial class MainWindow : Window, IDisposable
 
     private static bool IsReviewed(ConflictWorkItem item) => item.ReviewRationale is not null || item.Classification == EvidenceClassification.Intentional;
 
-    private async void UndoArchiveOrderClicked(object sender, RoutedEventArgs e)
+    private async void UndoArchiveOrderClicked(object sender, RoutedEventArgs e) => await RunArchiveChangeAsync(true);
+
+    private void PreviewMo2PriorityClicked(object sender, RoutedEventArgs e)
     {
-        if (RejectArchiveMutationWhileBusy("archive-undo")) return;
-        SetArchiveOperationLocked(true);
-        try
+        if (_scanLocked || _archiveOperationLocked || _archiveNeedsRefresh || _receipt?.EditableArchiveOrderEvidence?.Mo2Priority is null) return;
+        if (_workspace.CanReset && MessageBox.Show(this, "Replace the current preview with MO2 priority? No files will be written.", "Replace preview", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        Execute("preview-mo2-priority", () =>
         {
-            ErrorTextBlock.Visibility = Visibility.Collapsed;
-            RecordAction("archive-undo", "started", "Restoring the last archive-order backup");
-            await Task.Run(_workspace.UndoLastApply);
-            RecordAction("archive-undo", "completed", "Backup restored and verified");
-            await ScanSelectedProfileAsync(false, true);
-        }
-        catch (Exception exception) { ShowError("archive-undo", exception); }
-        finally { SetArchiveOperationLocked(false); }
+            string[] selected = _selectedArchiveNames;
+            string[] before = _workspace.ProposedOrder.ToArray();
+            try
+            {
+                _workspace.SetMo2PriorityOrder();
+                _workspace.PreviewOrder();
+            }
+            catch
+            {
+                _workspace.SetProposedOrder(before);
+                throw;
+            }
+            if (_workspace.CanReset || _workspace.CanApply) RefreshArchiveConflictPreview();
+            else RestoreScannedArchiveConflictPresentation();
+            RefreshArchiveRail();
+            ApplyArchiveTreeFilter();
+            SelectArchivesInLoadOrder(selected);
+            SetOverviewSelection(selected);
+            ShowProposalStatus();
+        });
     }
 
     private void ResetArchiveOrderClicked(object sender, RoutedEventArgs e)
     {
+        if (_scanLocked || _archiveOperationLocked || _archiveNeedsRefresh) return;
         Execute("archive-order-reset", () =>
         {
             string[] selected = _selectedArchiveNames;
@@ -576,11 +602,14 @@ public partial class MainWindow : Window, IDisposable
             SelectArchivesInLoadOrder(selected);
             SetOverviewSelection(selected);
             WorkspaceStatusTextBlock.Text = "Restored the scanned archive order in the preview.";
+            WinnerChangesPanel.Visibility = Visibility.Collapsed;
+            UpdateShell();
         });
     }
 
     private void FocusArchiveLoadOrderClicked(object sender, RoutedEventArgs e)
     {
+        if (_scanLocked || _archiveOperationLocked || _archiveNeedsRefresh) return;
         Execute("archive-order-guidance", () =>
         {
             ProfileScanReceipt? receipt = _receipt;
@@ -588,7 +617,12 @@ public partial class MainWindow : Window, IDisposable
             if (ArchiveOrderGuidance.OpensPreparedOrder(evidence))
             {
                 _workspace.PreviewOrder();
-                WorkspaceStatusTextBlock.Text = _workspace.PreviewStatus;
+                if (_workspace.HasPendingOrder)
+                {
+                    RefreshArchiveConflictPreview();
+                    RefreshArchiveRail();
+                }
+                ShowProposalStatus();
                 if (_workspace.CanApply)
                 {
                     ApplyArchiveOrderButton.BringIntoView();
@@ -598,7 +632,7 @@ public partial class MainWindow : Window, IDisposable
             }
             if (evidence.IncompleteArchiveLane != ArchiveOrderProblemLane.None)
             {
-                SupportTab.IsSelected = true;
+                NavigateTo(SupportTab);
                 UpdateSupportSurface();
                 Dispatcher.BeginInvoke(DiagnosticsTextBox.Focus, DispatcherPriority.Input);
                 return;
@@ -628,12 +662,84 @@ public partial class MainWindow : Window, IDisposable
 
     private void ArchiveSearchTextChanged(object sender, TextChangedEventArgs e)
     {
+        UpdateArchiveMatches();
+        if (_restoringArchiveFind || ArchiveFindControls.Visibility != Visibility.Visible) return;
+        if (_archiveMatches.Length == 0)
+        {
+            ArchiveOrderListBox.UnselectAll();
+            return;
+        }
         string query = ArchiveSearchTextBox.Text.Trim();
-        if (query.Length == 0) return;
-        ArchiveRailItem? match = ArchiveOrderListBox.Items.Cast<ArchiveRailItem>().FirstOrDefault(value => value.ArchiveName.Contains(query, StringComparison.OrdinalIgnoreCase));
-        if (match is null) return;
+        SelectArchiveMatch(_archiveMatches.FirstOrDefault(row => row.ArchiveName.Equals(query, StringComparison.OrdinalIgnoreCase))
+            ?? _archiveMatches.FirstOrDefault(row => row.Provider.Equals(query, StringComparison.OrdinalIgnoreCase))
+            ?? _archiveMatches[0]);
+    }
+
+    private void ResetArchiveFind()
+    {
+        ArchiveSearchTextBox.Clear();
+        ArchiveDestination.Clear();
+        _selectedArchiveNames = [];
+        _selectedArchiveNode = null;
+    }
+
+    private void RestoreArchiveFind(string text)
+    {
+        _restoringArchiveFind = true;
+        try { ArchiveSearchTextBox.Text = text; }
+        finally { _restoringArchiveFind = false; }
+    }
+
+    private void UpdateArchiveMatches()
+    {
+        string query = ArchiveSearchTextBox.Text.Trim();
+        _archiveMatches = query.Length == 0 ? [] : _archiveRailItems.Where(row => row.Matches(query)).ToArray();
+        ArchiveFindControls.Visibility = query.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        UpdateArchiveMatchCount();
+    }
+
+    private int SelectedMatchIndex() => ArchiveOrderListBox.SelectedItems.Count == 1 && ArchiveOrderListBox.SelectedItem is ArchiveRailItem selected
+        ? Array.IndexOf(_archiveMatches, selected) : -1;
+
+    private void UpdateArchiveMatchCount()
+    {
+        if (ArchiveFindControls.Visibility != Visibility.Visible) return;
+        int index = SelectedMatchIndex();
+        int count = _archiveMatches.Length;
+        ArchiveMatchCount.Text = count == 0 ? "No match" : index >= 0 ? $"{index + 1}/{count}" : $"{count} found";
+        NextArchiveMatch.IsEnabled = PreviousArchiveMatch.IsEnabled = count > 1 || count == 1 && index < 0;
+    }
+
+    private void SelectArchiveMatch(ArchiveRailItem match)
+    {
+        if (ArchiveOrderListBox.SelectedItems.Count > 1) ArchiveOrderListBox.UnselectAll();
         ArchiveOrderListBox.SelectedItem = match;
         ArchiveOrderListBox.ScrollIntoView(match);
+    }
+
+    private void StepArchiveMatch(object sender, RoutedEventArgs e) => StepArchiveMatch(sender == PreviousArchiveMatch);
+
+    private void StepArchiveMatch(bool backwards)
+    {
+        int count = _archiveMatches.Length;
+        if (count == 0) return;
+        int index = SelectedMatchIndex();
+        if (index < 0 && backwards) index = 0;
+        SelectArchiveMatch(_archiveMatches[(index + (backwards ? -1 : 1) + count) % count]);
+    }
+
+    private void ArchiveFindKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter) StepArchiveMatch(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+        else if (e.Key == Key.Escape) ArchiveSearchTextBox.Clear();
+        else return;
+        e.Handled = true;
+    }
+
+    private void ClearArchiveFindClicked(object sender, RoutedEventArgs e)
+    {
+        ArchiveSearchTextBox.Clear();
+        ArchiveSearchTextBox.Focus();
     }
 
     private void ArchiveTreeFilterChanged(object sender, EventArgs e)
@@ -656,28 +762,41 @@ public partial class MainWindow : Window, IDisposable
 
     private void ArchiveConflictTreeSelectionChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
     {
+        if (_selectedArchiveNames.Length > 1 && (_syncingArchiveSelection || e.NewValue is not ArchiveConflictNode))
+        {
+            PresentMultipleArchives(_selectedArchiveNames);
+            return;
+        }
+        SetSelectionAction(null);
         switch (e.NewValue)
         {
             case ArchiveConflictNode archive:
-                _selectedArchiveNode = archive;
-                OpenSelectedArchiveButton.IsEnabled = true;
                 if (!_syncingArchiveSelection)
                 {
                     SelectArchiveInLoadOrder(archive.ArchiveName);
                     SetOverviewSelection(archive.ArchiveName);
                 }
-                ArchiveSelectedTitleTextBlock.Text = $"{archive.ArchiveName}  ·  {archive.Provider}";
-                ArchiveSelectedMeaningTextBlock.Text = archive.CountSummary + ". Expand a result group to inspect exact files inline.";
-                ArchiveSelectedTechnicalTextBlock.Text = $"Load position: {archive.OrderPosition}\nPhysical archive: {archive.PhysicalPath ?? "unavailable"}";
+                PresentArchiveSelection(archive);
                 break;
             case ArchiveConflictGroupNode group:
                 ArchiveSelectedTitleTextBlock.Text = group.Header;
-                ArchiveSelectedMeaningTextBlock.Text = group.Tone switch { ArchiveTreeTone.Winning => "The current order selects this archive's copies of these files.", ArchiveTreeTone.Losing => "A higher archive supplies these files instead.", ArchiveTreeTone.Same => "These files have exactly the same content as the winning copies.", ArchiveTreeTone.Unknown => "Resolve the named archive problem before deciding which copy should take priority.", _ => "Only this archive contains these files." };
+                ArchiveSelectedMeaningTextBlock.Text = group.Tone switch
+                {
+                    ArchiveTreeTone.Winning when group.Children.Any(file => file.Outcome.Disposition == ArchiveResourceDisposition.WinningAndLosing) => "These copies override lower archives. A higher archive still wins some of these files. Select a file to see all suppliers.",
+                    ArchiveTreeTone.Winning => "This archive supplies these files in the order shown.",
+                    ArchiveTreeTone.Losing => "A higher archive supplies these files instead.",
+                    ArchiveTreeTone.Same => "These files have exactly the same content as the winning copies.",
+                    ArchiveTreeTone.Unknown => "Check the archive warning before deciding which copy should take priority.",
+                    _ => "Only this archive contains these files."
+                };
                 ArchiveSelectedTechnicalTextBlock.Text = string.Empty;
                 break;
             case ArchiveResourceNode resource:
+                if (IsRecordedFile(resource.Outcome)) SetSelectionAction("All suppliers", hash: resource.Outcome.ResourceHash);
                 ArchiveSelectedTitleTextBlock.Text = resource.Path;
-                ArchiveSelectedMeaningTextBlock.Text = resource.PlainMeaning + " " + resource.ProviderContext;
+                ArchiveSelectedMeaningTextBlock.Text = _previewingArchiveOrder
+                    ? $"Preview only · {resource.ProviderContext}"
+                    : resource.PlainMeaning + " " + resource.ProviderContext;
                 ArchiveSelectedTechnicalTextBlock.Text = resource.TechnicalEvidence;
                 break;
         }
@@ -686,9 +805,11 @@ public partial class MainWindow : Window, IDisposable
     private void ArchiveOrderSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingArchiveSelection) return;
+        UpdateArchiveSelectionControls();
         string[] selected = ArchiveOrderListBox.SelectedItems.Cast<ArchiveRailItem>().Select(value => value.ArchiveName).ToArray();
         SetOverviewSelection(selected);
         if (selected.Length == 1) SelectArchiveInConflictTree(selected[0]);
+        else if (selected.Length == 0) ShowArchiveWithoutResults(null);
     }
 
     private void SelectArchiveInLoadOrder(string archiveName)
@@ -700,19 +821,29 @@ public partial class MainWindow : Window, IDisposable
         _syncingArchiveSelection = true;
         try
         {
-            ArchiveOrderListBox.SelectedItems.Clear();
-            foreach (string archiveName in archiveNames)
+            var selection = ArchiveOrderListBox.SelectedItems;
+            if (selection.Count != archiveNames.Length || !selection.Cast<ArchiveRailItem>().Select(item => item.ArchiveName).SequenceEqual(archiveNames, StringComparer.OrdinalIgnoreCase))
             {
-                ArchiveRailItem? item = ArchiveOrderListBox.Items.Cast<ArchiveRailItem>().FirstOrDefault(value => string.Equals(value.ArchiveName, archiveName, StringComparison.OrdinalIgnoreCase));
-                if (item is not null) ArchiveOrderListBox.SelectedItems.Add(item);
+                selection.Clear();
+                if (archiveNames.Length == 1)
+                {
+                    ArchiveRailItem? item = _archiveRailItems.FirstOrDefault(row => row.ArchiveName.Equals(archiveNames[0], StringComparison.OrdinalIgnoreCase));
+                    if (item is not null) selection.Add(item);
+                }
+                else if (archiveNames.Length > 1)
+                {
+                    var byName = _archiveRailItems.ToDictionary(row => row.ArchiveName, StringComparer.OrdinalIgnoreCase);
+                    foreach (string name in archiveNames)
+                        if (byName.TryGetValue(name, out var row)) selection.Add(row);
+                }
             }
-            if (archiveNames.Length > 0)
-            {
-                ArchiveRailItem? first = ArchiveOrderListBox.Items.Cast<ArchiveRailItem>().FirstOrDefault(value => string.Equals(value.ArchiveName, archiveNames[0], StringComparison.OrdinalIgnoreCase));
-                if (first is not null) ArchiveOrderListBox.ScrollIntoView(first);
-            }
+            if (selection.Count > 0) ArchiveOrderListBox.ScrollIntoView(selection[0]);
         }
-        finally { _syncingArchiveSelection = previous; }
+        finally
+        {
+            _syncingArchiveSelection = previous;
+            UpdateArchiveSelectionControls();
+        }
     }
 
     private void SelectArchiveInConflictTree(string archiveName)
@@ -724,17 +855,33 @@ public partial class MainWindow : Window, IDisposable
             ArchiveConflictNode? archive = _archiveTree.Find(archiveName);
             if (archive is null)
             {
-                ArchiveModFilterTextBox.Text = string.Empty;
-                ArchiveFileFilterTextBox.Text = string.Empty;
-                ApplyArchiveTreeFilter();
-                archive = _archiveTree.Find(archiveName);
+                ShowArchiveWithoutResults(archiveName);
+                return;
             }
-            if (archive is null) return;
             SelectVisibleArchive(archive, false);
-            SelectArchiveInLoadOrder(archiveName);
-            SetOverviewSelection(archiveName);
         }
         finally { _syncingArchiveSelection = previous; }
+    }
+
+    private void ShowArchiveWithoutResults(string? name)
+    {
+        if (_selectedArchiveNode is not null && ArchiveConflictTreeView.ItemContainerGenerator.ContainerFromItem(_selectedArchiveNode) is TreeViewItem item)
+            item.IsSelected = false;
+        _selectedArchiveNode = null;
+        OpenSelectedArchiveButton.IsEnabled = false;
+        SetSelectionAction(null);
+        ArchiveSelectedTechnicalTextBlock.Text = string.Empty;
+        if (_selectedArchiveNames.Length > 1) PresentMultipleArchives(_selectedArchiveNames);
+        else if (name is null) PresentArchiveStart();
+        else
+        {
+            ArchiveSelectedTitleTextBlock.Text = name;
+            ArchiveSelectedMeaningTextBlock.Text = Competition.HasFiles(name)
+                ? "Your filters hide shared files. Compare mods to see all overlaps without clearing your filters."
+                : _receipt?.ArchiveFailures.Length > 0 || _receipt?.ArchiveOrderEvidence?.Kind == ArchiveOrderEvidenceKind.Unresolved
+                    ? "No overlap shown. Check scan coverage before deciding whether to move this archive."
+                    : "No shared files were found for this archive. Turn on Show non-conflicting files to see its other files.";
+        }
     }
 
     private void SetOverviewSelection(string? archiveName) => SetOverviewSelection(archiveName is null ? [] : [archiveName]);
@@ -743,6 +890,8 @@ public partial class MainWindow : Window, IDisposable
     {
         string[] selected = archiveNames.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         _selectedArchiveNames = selected;
+        CompareArchives.Visibility = selected.Length > 0 && selected.Any(Competition.HasFiles) ? Visibility.Visible : Visibility.Collapsed;
+        if (selected.Length > 1) PresentMultipleArchives(selected);
         LoadOrderOverviewBar.SelectedArchives = selected;
         ConflictOverviewBar.SelectedArchives = selected;
         RefreshRelationshipOverviews(selected);
@@ -751,8 +900,17 @@ public partial class MainWindow : Window, IDisposable
     private void SelectVisibleArchive(ArchiveConflictNode archive, bool focus)
     {
         ArchiveConflictTreeView.UpdateLayout();
-        if (ArchiveConflictTreeView.ItemContainerGenerator.ContainerFromItem(archive) is not TreeViewItem item) return;
-        item.IsSelected = true;
+        int index = ArchiveConflictTreeView.Items.IndexOf(archive);
+        if (index < 0) return;
+        ItemContainerGenerator generator = ArchiveConflictTreeView.ItemContainerGenerator;
+        if (generator.ContainerFromIndex(index) is null && FindDescendant<VirtualizingStackPanel>(ArchiveConflictTreeView) is { } panel)
+        {
+            panel.BringIndexIntoViewPublic(index);
+            ArchiveConflictTreeView.UpdateLayout();
+        }
+        if (generator.ContainerFromIndex(index) is not TreeViewItem item || !ReferenceEquals(item.DataContext, archive)) return;
+        if (item.IsSelected && _selectedArchiveNames.Length == 1) PresentArchiveSelection(archive);
+        else item.IsSelected = true;
         item.BringIntoView();
         if (focus) item.Focus();
     }
@@ -846,22 +1004,8 @@ public partial class MainWindow : Window, IDisposable
         Execute("open-code-provider", () =>
         {
             if (SelectedProviderComboBox.SelectedItem is not string provider) throw new InvalidOperationException("Select a mod first.");
-            string directory;
-            if (_managerKind == ModManagerKind.Vortex)
-            {
-                string contextPath = _vortexContextPath ?? throw new InvalidOperationException("The Vortex bridge context is unavailable.");
-                VortexManagerContext context = VortexManagerContextStore.Read(contextPath);
-                directory = string.Equals(provider, "Game directory", StringComparison.OrdinalIgnoreCase) ? context.GameRoot : context.Providers.FirstOrDefault(value => string.Equals(value.Name, provider, StringComparison.OrdinalIgnoreCase))?.RootPath ?? throw new DirectoryNotFoundException($"The active Vortex provider folder could not be found: {provider}");
-            }
-            else if (_managerKind == ModManagerKind.Manual)
-            {
-                directory = Path.GetFullPath(Mo2RootTextBox.Text);
-            }
-            else
-            {
-                Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(Mo2RootTextBox.Text);
-                directory = provider == "Overwrite" ? paths.OverwriteRoot : Path.Combine(paths.ModsRoot, provider);
-            }
+            string directory = _receipt?.SourceProviders.FirstOrDefault(value => string.Equals(value.Name, provider, StringComparison.OrdinalIgnoreCase))?.RootPath
+                ?? throw new DirectoryNotFoundException($"The scanned provider folder could not be found: {provider}");
             if (!Directory.Exists(directory)) throw new DirectoryNotFoundException($"The active provider folder could not be found: {provider}");
             Process.Start(new ProcessStartInfo("explorer.exe", directory) { UseShellExecute = true });
         });
@@ -895,21 +1039,27 @@ public partial class MainWindow : Window, IDisposable
 
     private void CopyDiagnosticReportClicked(object sender, RoutedEventArgs e)
     {
+        string report = CurrentSupportReport();
         Execute("copy-diagnostic-report", () =>
         {
-            Clipboard.SetText(CurrentSupportReport());
+            Clipboard.SetText(report);
             FooterStatusTextBlock.Text = "Copied support report";
         });
     }
 
     private void SaveDiagnosticReportClicked(object sender, RoutedEventArgs e)
     {
+        SaveFileDialog picker = new() { Title = "Save support report", FileName = $"support-report-{DateTime.Now:yyyy-MM-dd-HHmmss}.txt", Filter = "Text report|*.txt" };
+        if (picker.ShowDialog(this) != true) return;
+        WriteSupportReport(picker.FileName);
+    }
+
+    private void WriteSupportReport(string path)
+    {
+        string report = CurrentSupportReport();
         Execute("save-diagnostic-report", () =>
         {
-            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Cyberpunk Conflict Studio Reports");
-            Directory.CreateDirectory(directory);
-            string path = Path.Combine(directory, "support-report-" + DateTime.Now.ToString("yyyy-MM-dd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + ".txt");
-            File.WriteAllText(path, CurrentSupportReport());
+            File.WriteAllText(path, report);
             WorkspaceStatusTextBlock.Text = $"Support report saved to {path}";
             FooterStatusTextBlock.Text = "Support report saved";
         });
@@ -920,39 +1070,81 @@ public partial class MainWindow : Window, IDisposable
         Execute("open-diagnostics-folder", () =>
         {
             Directory.CreateDirectory(_diagnostics.DirectoryPath);
-            Process.Start(new ProcessStartInfo("explorer.exe", _diagnostics.DirectoryPath) { UseShellExecute = true });
+            using var explorer = Process.Start(new ProcessStartInfo(Path.GetFullPath(_diagnostics.DirectoryPath)) { UseShellExecute = true });
         });
     }
+
+    private Task _exportTask = Task.CompletedTask;
 
     private void ExportClicked(object sender, RoutedEventArgs e)
     {
-        if (_historyBusy || !_noteSaveTask.IsCompleted)
-        {
-            WorkspaceStatusTextBlock.Text = "Wait for saved notes to finish loading or saving before exporting.";
-            return;
-        }
-        Execute("support-export", () =>
-        {
-            if (_receipt is null) throw new InvalidOperationException("Run a profile scan before exporting.");
-            string safeProfile = string.Concat(_receipt.ProfileName.Select(value => Path.GetInvalidFileNameChars().Contains(value) ? '_' : value));
-            string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Cyberpunk Conflict Studio Exports", safeProfile + " " + DateTime.Now.ToString("yyyy-MM-dd HHmmss", System.Globalization.CultureInfo.InvariantCulture));
-            SupportCapsuleWriter.Write(directory, SupportCapsuleBuilder.Build(_receipt, _decisions, _notes));
-            WorkspaceStatusTextBlock.Text = $"Support bundle exported to {directory}";
-            FooterStatusTextBlock.Text = "Support bundle exported";
-        });
+        if (_historyBusy || !_noteSaveTask.IsCompleted || _scanLocked || _archiveOperationLocked || !_exportTask.IsCompleted || _receipt is not { } scan) return;
+        OpenFolderDialog picker = new() { Title = "Choose where to create the support bundle" };
+        if (picker.ShowDialog(this) != true || !ReferenceEquals(scan, _receipt)) return;
+        string directory = Path.Combine(picker.FolderName, $"Conflict Studio {DateTime.Now:yyyy-MM-dd HHmmss-fff}");
+        _exportTask = SaveBundleAsync(scan, directory, IncludeReviewText.IsChecked == true);
     }
 
-    private void LoadReceipt(ProfileScanReceipt receipt, string managerRoot, object profile, bool preserveArchiveUndo = false)
+    internal static SupportCapsule BuildShareableBundle(ProfileScanReceipt scan, EvidenceDecision[] decisions, EvidenceNote[] notes, bool includeText)
+        => SupportCapsuleBuilder.Build(scan, includeText ? decisions : decisions.Select(decision => decision with { Rationale = "Review text withheld" }).ToArray(), includeText ? notes : []);
+
+    private async Task SaveBundleAsync(ProfileScanReceipt scan, string directory, bool includeText)
+    {
+        EvidenceDecision[] decisions = _decisions;
+        EvidenceNote[] notes = _notes;
+        ExportButton.IsEnabled = false;
+        IncludeReviewText.IsChecked = false;
+        WorkspaceStatusTextBlock.Text = "Writing the support bundle…";
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (Directory.Exists(directory)) throw new IOException("The export folder already exists. Choose another location.");
+                SupportCapsuleWriter.Write(directory, BuildShareableBundle(scan, decisions, notes, includeText));
+            });
+            if (ReferenceEquals(scan, _receipt))
+            {
+                WorkspaceStatusTextBlock.Text = $"Support bundle exported to {directory}";
+                FooterStatusTextBlock.Text = "Support bundle exported";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(scan, _receipt)) ShowError("support-export", ex);
+            else _diagnostics.TryWrite("support-export", ex);
+        }
+        finally { ExportButton.IsEnabled = !_historyBusy && _receipt is not null && !_scanLocked && _noteSaveTask.IsCompleted; }
+    }
+
+    private async Task LoadReceipt(ProfileScanReceipt receipt, string managerRoot, object profile, bool preserveArchiveUndo = false)
     {
         bool restoreView = _receipt is null || _receipt.InstallationId != receipt.InstallationId || _receipt.ProfileName != receipt.ProfileName || _receipt.ManagerKind != receipt.ManagerKind;
+        ProfileViewState? view = null;
+        if (restoreView && receipt.InstallationId is { } installation)
+        {
+            CancellationToken token = _scanCancellation?.Token ?? CancellationToken.None;
+            await _viewSaveTask.WaitAsync(token);
+            view = await Task.Run(() => _viewStateStore.Load(receipt.ManagerKind, installation, receipt.ProfileName), token);
+            token.ThrowIfCancellationRequested();
+            if (_investigationClosed) return;
+        }
+        if (!restoreView) IncludeRecoveryAction();
+        ArchiveView? archives = restoreView ? null : CaptureArchiveView();
         SaveCurrentView();
         _restoringView = true;
-        try { LoadReceiptContents(receipt, managerRoot, profile, preserveArchiveUndo); }
+        try { LoadReceiptContents(receipt, managerRoot, profile, preserveArchiveUndo, restoreView); }
         finally { _restoringView = false; }
-        BeginInvestigation(receipt, restoreView);
+        IncludeReviewText.IsChecked = false;
+        if (view is not null) ApplyProfileView(view);
+        BeginInvestigation(receipt);
+        ResetSearch();
+        if (restoreView) _back.Clear();
+        else if (archives is not null) RestoreArchiveView(archives);
+        RefreshOverview();
+        UpdateShell();
     }
 
-    private void LoadReceiptContents(ProfileScanReceipt receipt, string managerRoot, object profile, bool preserveArchiveUndo)
+    private void LoadReceiptContents(ProfileScanReceipt receipt, string managerRoot, object profile, bool preserveArchiveUndo, bool profileChanged)
     {
         _codeComparisonWindow?.Close();
         EvidenceDecisionStore decisionStore = new(_decisionDirectory);
@@ -964,11 +1156,14 @@ public partial class MainWindow : Window, IDisposable
         Func<Mo2ArchiveProfile> refresh;
         string profileSource;
         string workspaceRoot;
+        string installationRoot = managerRoot;
         if (profile is VortexProfileOption vortex)
         {
             VortexManagerContext context = VortexManagerContextStore.Read(vortex.ContextPath);
+            RequireVortexIdentity(receipt, context);
+            installationRoot = context.GameRoot;
             target = VortexArchiveWriteTargetResolver.Resolve(vortex.ContextPath, context);
-            if (!receipt.DeploymentFresh) target = target with { WriteBlockedReason = "Open Vortex, deploy the active profile, and refresh before applying an archive order." };
+            if (!receipt.DeploymentFresh) target = target with { WriteBlockedReason = receipt.EditableArchiveOrderEvidence?.Message ?? "Refresh the Vortex profile before applying an archive order." };
             refresh = () =>
             {
                 VortexManagerContext current = VortexManagerContextStore.Read(vortex.ContextPath);
@@ -1000,20 +1195,44 @@ public partial class MainWindow : Window, IDisposable
         }
         Mo2ArchiveProfile editableArchives = new(receipt.ProfileName, profileSource, receipt.EditableArchiveInventory, receipt.EditableArchiveOrder, receipt.EditableArchiveOrderEvidence);
         _workspace.LoadProfile(editableArchives, target, workspaceRoot, refresh, receipt.InstallationId, preserveArchiveUndo);
+        if (profileChanged) ResetArchiveFind();
         _workspace.SetResourceProviders(receipt.InstallationId, receipt.ProfileName, receipt.ResourceConflicts.SelectMany(value => value.Providers).ToArray());
         _workspace.SetUnreadableArchives(receipt.ArchiveFailures.Select(value => value.ArchiveName).ToArray());
+        CloseInspector();
         _receipt = receipt;
+        _indexedConflicts = null;
+        _competition = null;
+        if (profile is Mo2Profile selected && !Equals(_committedProfile, selected))
+            _committedChoices = ProfileComboBox.Items.OfType<Mo2Profile>().ToArray();
+        else if (profile is not Mo2Profile) _committedChoices = [];
+        _committedProfile = profile;
+        _committedSelection = new(receipt.ManagerKind, installationRoot, receipt.ProfileName, receipt.ManagerContextPath, null);
+        DiscardReviewDrafts();
+        ClearMo2Priority();
+        if (profile is Mo2Profile && receipt.EditableArchiveOrderEvidence is { Mo2Priority: { } priority } order)
+        {
+            Mo2PriorityPanel.Visibility = Visibility.Visible;
+            string source = order.SourcePath ?? (order.Kind == ArchiveOrderEvidenceKind.FilenameFallback ? "filename order" : "unresolved");
+            string scope = target.Provider == "Profile archive order" ? "this profile" : "may affect other profiles";
+            string destination = target.WriteBlockedReason ?? $"Apply writes to {target.ModlistPath} ({scope}).";
+            string launch = priority.LaunchOrder is null ? "" : " MO2 prepares the list at launch. Check the expected groups below.";
+            Mo2OrderSource.Text = $"Legacy archive order on disk · {source}.{launch} {destination}";
+            Mo2ProviderList.ItemsSource = priority.LaunchOrder is null ? priority.Providers : priority.Providers.Concat(priority.LaunchOrder.Split('\n')).ToArray();
+            Mo2PriorityExpander.Header = $"MO2 priority · highest first · {receipt.ActiveProviders.Length:N0} active mods";
+            if (_workspace.SaveRestriction is null && priority.ProposedOrder.Length > 1 && priority.ProposedOrder.Length == receipt.EditableArchiveOrder.Length)
+                Mo2PriorityButton.Visibility = Visibility.Visible;
+        }
         _sourceFileLocations = new SourceFileLocations(receipt);
         _decisions = decisions;
         _workItems = workItems;
         _archiveRelationshipResources = receipt.ResourceConflicts.SelectMany(value => value.Providers).ToArray();
         _archivePreviewResources = ArchiveConflictPreview.RehydrateResources(receipt.ArchiveSummaries ?? []);
+        _previewingArchiveOrder = false;
+        _archivePreviewUnavailable = false;
         RefreshArchiveRail();
         _archiveTree.Load(receipt.ArchiveSummaries ?? []);
         ApplyArchiveTreeFilter();
         SetArchiveOverviewEntries(receipt);
-        _previewingArchiveOrder = false;
-        _archivePreviewUnavailable = false;
         ArchiveOrderEvidence evidence = receipt.ArchiveOrderEvidence ?? new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, null, null, "Archive order evidence is unavailable.");
         PresentArchiveOrderEvidence(evidence);
         if (evidence.IsRepairableLegacyOrder && receipt.ArchiveFailures.Length == 0)
@@ -1034,20 +1253,17 @@ public partial class MainWindow : Window, IDisposable
         ApplyQueueFilter();
         ExportButton.IsEnabled = true;
         ScanProfileButton.Content = "Refresh";
-        CodeCaseCounts codeCounts = CodeCaseWorkspace.Counts(codeItems);
-        WorkspaceStatusTextBlock.Text = $"Scan complete: {receipt.ResourceConflicts.Length:N0} archive conflicts; {codeCounts.ProvenConflicts} confirmed code conflicts; {codeCounts.NeedsDecision} code items to review.";
+        WorkspaceStatusTextBlock.Text = string.Empty;
         FooterStatusTextBlock.Text = receipt.Metrics is null ? "Scan complete" : $"Scan complete in {receipt.Metrics.TotalElapsedMilliseconds:N0} ms";
         if (receipt.Metrics?.RefreshedArchiveFingerprints > 0) FooterStatusTextBlock.Text += " · archive fingerprint cache refreshed";
         if (receipt.Metrics is { PackedCacheHits: > 0, CodeCacheHits: > 0 }) FooterStatusTextBlock.Text += " · unchanged analysis reused";
-        int failureCount = receipt.ArchiveFailures.Length + (receipt.SourceFailures ?? []).Length + receipt.ArchiveXlFailures.Length;
-        DiagnosticsSummaryTextBlock.Text = failureCount == 0 ? "No scan failures. If an action misbehaves, reproduce it once and copy the report." : $"{failureCount} scan issue{(failureCount == 1 ? string.Empty : "s")} recorded. Copy the report when requesting support.";
         UpdateSupportSurface();
         HistoricalDiagnosticsTextBox.Text = _diagnostics.ReadRecent();
     }
 
     private void PresentArchiveOrderEvidence(ArchiveOrderEvidence evidence)
     {
-        ArchiveOrderEvidenceTextBlock.Text = ArchiveOrderGuidance.Summary(evidence, _managerKind);
+        ArchiveOrderEvidenceTextBlock.Text = ArchiveOrderGuidance.Summary(evidence, _receipt?.ManagerKind ?? _managerKind);
         ArchiveOrderDetailsTextBlock.Text = evidence.Message;
         ArchiveOrderDetailsExpander.IsExpanded = false;
         ArchiveOrderDetailsExpander.Visibility = string.IsNullOrWhiteSpace(evidence.Message) ? Visibility.Collapsed : Visibility.Visible;
@@ -1056,8 +1272,10 @@ public partial class MainWindow : Window, IDisposable
         bool maintenance = evidence.IgnoredEntries.Length > 0 && !evidence.PreserveInactiveArchives || evidence.UnlistedArchives.Length > 0;
         _orderProblemLane = orderBlocked || repairDraft ? evidence.ProblemLane : ArchiveOrderProblemLane.None;
         ArchiveOrderEvidenceTitleTextBlock.Text = repairDraft ? "Archive-order repair draft ready" : orderBlocked ? ArchiveOrderGuidance.BlockedTitle(evidence) : maintenance ? ArchiveOrderGuidance.MaintenanceTitle(evidence) : $"Order verified · {evidence.Provider ?? "filename order"}";
+        if (_receipt?.EditableArchiveOrderEvidence is { } legacy)
+            PresentLegacySource(legacy, !orderBlocked && !repairDraft, maintenance);
         ArchiveOrderActionButton.Content = ArchiveOrderGuidance.ActionLabel(evidence);
-        ArchiveOrderEvidenceTextBlock.Visibility = orderBlocked || repairDraft || maintenance ? Visibility.Visible : Visibility.Collapsed;
+        ArchiveOrderEvidenceTextBlock.Visibility = orderBlocked || repairDraft || maintenance || _receipt?.EditableArchiveOrderEvidence is not null ? Visibility.Visible : Visibility.Collapsed;
         ArchiveOrderActionButton.Visibility = orderBlocked || repairDraft || maintenance ? Visibility.Visible : Visibility.Collapsed;
         FindUnlistedArchivesButton.Visibility = evidence.UnlistedArchives.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         FindUnlistedArchivesButton.IsEnabled = !_scanLocked && !_archiveOperationLocked && evidence.UnlistedArchives.Length > 0;
@@ -1075,6 +1293,17 @@ public partial class MainWindow : Window, IDisposable
         string provider = QueueProviderComboBox?.SelectedItem as string ?? "All mods";
         string otherProvider = QueueOtherProviderComboBox?.SelectedItem as string ?? "All mods";
         ConflictWorkItem[] rows = CodeCaseWorkspace.Filter(CodeWorkItems(), query, view, surface, provider, otherProvider);
+        ClearQueueSearchTextBox.Visibility = query.Length > 0 ? Visibility.Visible : Visibility.Hidden;
+        ClearQueueViewComboBox.Visibility = view == "Actionable" ? Visibility.Hidden : Visibility.Visible;
+        ClearQueueSurfaceComboBox.Visibility = surface == "All" ? Visibility.Hidden : Visibility.Visible;
+        ClearQueueProviderComboBox.Visibility = provider == "All mods" ? Visibility.Hidden : Visibility.Visible;
+        ClearQueueOtherProviderComboBox.Visibility = otherProvider == "All mods" ? Visibility.Hidden : Visibility.Visible;
+        ClearFindingFiltersButton.IsEnabled = query.Length > 0 || view != "Actionable" || surface != "All" || provider != "All mods" || otherProvider != "All mods";
+        EmptyFindingsTextBlock.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        EmptyFindingsTextBlock.Text = _receipt is null ? "Scan a profile to see findings."
+            : ClearFindingFiltersButton.IsEnabled ? "No matches. Clear a filter or choose a different view."
+            : "No open conflicts or review items in this view. Check scan coverage for any gaps.";
+        FindingCountTextBlock.Text = $"{rows.Length:N0} shown";
         ConflictWorkItem? selected = WorkQueueDataGrid.SelectedItem as ConflictWorkItem;
         SortDescription[] sort = CurrentCodeSort();
         WorkQueueDataGrid.ItemsSource = rows;
@@ -1090,25 +1319,15 @@ public partial class MainWindow : Window, IDisposable
         int revision = ++_archiveFilterRevision;
         _archiveTree.Filter(ArchiveModFilterTextBox?.Text ?? string.Empty, ArchiveFileFilterTextBox?.Text ?? string.Empty, ShowNonConflictingFilesCheckBox?.IsChecked == true, OnlyConflictingArchivesCheckBox?.IsChecked == true);
         ArchiveConflictTreeView.ItemsSource = _archiveTree.VisibleArchives;
-        string previewState = _archivePreviewUnavailable ? "Preview unavailable · applied results shown · " : _previewingArchiveOrder ? "Preview · not applied · " : string.Empty;
+        string previewState = _archiveNeedsRefresh ? "Earlier scan · " : _archivePreviewUnavailable ? "Preview unavailable · applied results shown · " : _previewingArchiveOrder ? "Preview · not applied · " : string.Empty;
         ArchiveConflictCountTextBlock.Text = previewState + _archiveTree.ResultSummary + (ShowNonConflictingFilesCheckBox?.IsChecked == true ? string.Empty : " Non-conflicting files are hidden.");
         ArchiveConflictNode? selected = selectedName is not null && (selectedNames.Length == 0 || selectedNames.Contains(selectedName, StringComparer.OrdinalIgnoreCase)) ? _archiveTree.Find(selectedName) : null;
         if (selected is null && selectedNames.Length > 0) selected = _archiveTree.VisibleArchives.FirstOrDefault(value => selectedNames.Contains(value.ArchiveName, StringComparer.OrdinalIgnoreCase));
         if (selected is null)
         {
-            _selectedArchiveNode = null;
-            OpenSelectedArchiveButton.IsEnabled = false;
-            if (selectedNames.Length == 0)
-            {
-                _syncingArchiveSelection = true;
-                try { ArchiveOrderListBox.SelectedItems.Clear(); }
-                finally { _syncingArchiveSelection = false; }
-            }
+            if (selectedNames.Length == 0) SelectArchivesInLoadOrder([]);
             SetOverviewSelection(selectedNames);
-            bool hasResults = _archiveTree.VisibleArchives.Count > 0;
-            ArchiveSelectedTitleTextBlock.Text = selectedNames.Length == 1 ? selectedNames[0] : hasResults ? "Select an archive" : "No matching archive";
-            ArchiveSelectedMeaningTextBlock.Text = selectedNames.Length == 1 ? "This archive has no results in the current view. Change the filters or enable Show non-conflicting files to inspect it." : hasResults ? "Select an archive to show only the archives it overrides and the archives that override it." : "Clear or change the filters to restore archive results.";
-            ArchiveSelectedTechnicalTextBlock.Text = string.Empty;
+            ShowArchiveWithoutResults(selectedNames.Length == 1 ? selectedNames[0] : null);
             return;
         }
         _selectedArchiveNode = selected;
@@ -1127,8 +1346,6 @@ public partial class MainWindow : Window, IDisposable
             _syncingArchiveSelection = true;
             try { SelectVisibleArchive(selected, false); }
             finally { _syncingArchiveSelection = previous; }
-            if (overviewSelection.Length > 1) SelectArchivesInLoadOrder(overviewSelection);
-            SetOverviewSelection(overviewSelection);
         }, DispatcherPriority.Loaded);
     }
 
@@ -1141,10 +1358,13 @@ public partial class MainWindow : Window, IDisposable
     {
         if (_receipt is null) return;
         _workItems = ConflictWorkQueueBuilder.Build(_receipt, _decisions, _notes);
+        RefreshSearchFindings();
         ConflictWorkItem[] codeItems = CodeWorkItems();
         UpdateCodeCaseCounts(codeItems);
         ApplyQueueFilter();
-        if (selected is not null) WorkQueueDataGrid.SelectedItem = (WorkQueueDataGrid.ItemsSource as IEnumerable<ConflictWorkItem>)?.FirstOrDefault(value => value.Target == selected.Target && value.Surface == selected.Surface);
+        if (selected is not null && WorkQueueDataGrid.ItemsSource is IEnumerable<ConflictWorkItem> rows
+            && rows.FirstOrDefault(value => value.Target == selected.Target && value.Surface == selected.Surface) is { } match)
+            WorkQueueDataGrid.SelectedItem = match;
     }
 
     private ConflictWorkItem[] CodeWorkItems() => _workItems.Where(value => value.Surface != ConflictSurface.PackedResource).ToArray();
@@ -1229,6 +1449,7 @@ public partial class MainWindow : Window, IDisposable
         _scanLocked = locked;
         SetWorkspaceInputLocked(locked || _archiveOperationLocked);
         CancelScanButton.IsEnabled = locked;
+        UpdateShell();
     }
 
     private void SetArchiveOperationLocked(bool locked)
@@ -1236,33 +1457,54 @@ public partial class MainWindow : Window, IDisposable
         _archiveOperationLocked = locked;
         SetWorkspaceInputLocked(locked || _scanLocked);
         CancelScanButton.IsEnabled = _scanLocked;
+        UpdateShell();
     }
 
     private void SetWorkspaceInputLocked(bool locked)
     {
         if (locked) Keyboard.ClearFocus();
-        ManagerModeComboBox.IsHitTestVisible = !locked;
-        ManagerModeComboBox.Focusable = !locked;
-        Mo2RootTextBox.IsHitTestVisible = !locked;
-        Mo2RootTextBox.Focusable = !locked;
-        FindProfilesButton.IsHitTestVisible = !locked;
-        FindProfilesButton.Focusable = !locked;
-        ProfileComboBox.IsHitTestVisible = !locked;
-        ProfileComboBox.Focusable = !locked;
+        ManagerModeComboBox.IsEnabled = !locked;
+        Mo2RootTextBox.IsEnabled = !locked;
+        FindProfilesButton.IsEnabled = !locked;
+        ProfileComboBox.IsEnabled = !locked;
+        ReviewPanel.IsEnabled = !locked;
+        ArchiveOrderTabContent.IsEnabled = !locked;
         ArchiveOrderTabContent.IsHitTestVisible = !locked;
+        Mo2PriorityButton.IsEnabled = !locked;
         FindUnlistedArchivesButton.IsEnabled = !locked && _receipt?.ArchiveOrderEvidence?.UnlistedArchives.Length > 0;
-        ScanProfileButton.IsHitTestVisible = !locked;
-        ScanProfileButton.Focusable = !locked;
+        ScanProfileButton.IsEnabled = !locked;
+        UpdateSelection();
+    }
+
+    private void ClearMo2Priority()
+    {
+        ClearArchiveOutcome();
+        Mo2PriorityPanel.Visibility = Visibility.Collapsed;
+        Mo2PriorityButton.Visibility = Visibility.Collapsed;
+        Mo2PriorityExpander.IsExpanded = false;
+        Mo2ProviderList.ItemsSource = null;
+        Mo2OrderSource.Text = "";
     }
 
     private void InvalidateReceipt()
     {
+        DiscardReviewDrafts();
         SaveCurrentView();
         ClearInvestigation();
         _codeComparisonWindow?.Close();
         _workspace.ClearProfileState();
         if (WorkQueueDataGrid is null) return;
         _receipt = null;
+        CloseInspector();
+        _indexedConflicts = null;
+        _competition = null;
+        ResetSearch();
+        _back.Clear();
+        UpdateShell();
+        _committedSelection = null;
+        _committedProfile = null;
+        _committedChoices = [];
+        ClearMo2Priority();
         _sourceFileLocations = null;
         SelectedFileComboBox.ItemsSource = null;
         SelectedFilesPanel.Visibility = Visibility.Collapsed;
@@ -1279,7 +1521,7 @@ public partial class MainWindow : Window, IDisposable
         _archiveRelationshipResources = [];
         _archivePreviewResources = [];
         _archiveRailItems = [];
-        _selectedArchiveNames = [];
+        ResetArchiveFind();
         ArchiveConflictTreeView.ItemsSource = null;
         ArchiveOrderListBox.ItemsSource = null;
         ArchiveOrderEvidenceTextBlock.Text = "Run a profile scan to check the files inside your archives.";
@@ -1311,26 +1553,6 @@ public partial class MainWindow : Window, IDisposable
         UpdateSupportSurface();
     }
 
-    private Mo2Profile SelectedProfile() => ProfileComboBox.SelectedItem as Mo2Profile ?? throw new InvalidOperationException("Select an MO2 profile first.");
-
-    private string SelectedProfileName() => ProfileComboBox.SelectedItem switch { Mo2Profile mo2 => mo2.Name, VortexProfileOption vortex => vortex.Name, ManualProfileOption manual => manual.Name, _ => throw new InvalidOperationException("Select a manager profile first.") };
-
-    private void LoadVortexContext(string path)
-    {
-        string fullPath = Path.GetFullPath(path);
-        VortexManagerContext context = VortexManagerContextStore.Read(fullPath);
-        _managerKind = ModManagerKind.Vortex;
-        _vortexContextPath = fullPath;
-        SelectManagerMode(ModManagerKind.Vortex);
-        ManagerLocationLabel.Text = "Vortex profile information";
-        Mo2RootTextBox.Text = fullPath;
-        VortexProfileOption option = new(context.ProfileName, fullPath);
-        ProfileComboBox.ItemsSource = new[] { option };
-        ProfileComboBox.SelectedItem = option;
-        _preferences.TrySave(new WorkspacePreference(context.GameRoot, context.ProfileName, ModManagerKind.Vortex, fullPath));
-        FindProfilesButton.Content = "Connect";
-        WorkspaceStatusTextBlock.Text = context.DeploymentFresh ? "Vortex profile information loaded." : "Vortex has pending deployment changes. The scan will use deployed game files only.";
-    }
 
     private static async Task<VortexManagerContext> RefreshVortexContextAsync(string path, CancellationToken cancellationToken)
     {
@@ -1354,7 +1576,9 @@ public partial class MainWindow : Window, IDisposable
         {
             ManagerModeComboBox.SelectedItem = ManagerModeComboBox.Items.Cast<ComboBoxItem>().First(value => string.Equals(value.Tag?.ToString(), kind.ToString(), StringComparison.OrdinalIgnoreCase));
             _managerKind = kind;
+            FindProfilesButton.Content = kind == ModManagerKind.Vortex ? "Connect" : "Browse";
             ManagerLocationLabel.Text = kind switch { ModManagerKind.Vortex => "Vortex profile information", ModManagerKind.Manual => "Cyberpunk installation", _ => "MO2 installation" };
+            UpdateConnectionFields();
         }
         finally { _syncingManagerMode = false; }
     }
@@ -1402,12 +1626,16 @@ public partial class MainWindow : Window, IDisposable
 
     private void InvalidateMixedManagerReceiptAndShowScanError(Exception exception)
     {
-        if (exception is CrossManagerDeploymentException) InvalidateReceipt();
+        if (exception is CrossManagerDeploymentException && !HasStagedChanges) InvalidateReceipt();
         ShowError("profile-scan", exception);
     }
 
     private void RecordAction(string operation, string outcome, string detail)
     {
+        if (operation == "profile-scan" && outcome == "started" && _scanAttempt is { } attempt && _committedSelection is { } current
+            && attempt.ManagerKind == current.ManagerKind && attempt.ManagerKind != ModManagerKind.Vortex
+            && string.Equals(current.Root, attempt.Root, StringComparison.OrdinalIgnoreCase) && current.ProfileName == attempt.ProfileName)
+            IncludeRecoveryAction();
         string safeDetail = PrivatePathRedactor.Redact(detail);
         _sessionActions.Add(new DiagnosticAction(DateTimeOffset.UtcNow, operation, outcome, safeDetail));
         if (_sessionActions.Count > 100) _sessionActions.RemoveRange(0, _sessionActions.Count - 100);
@@ -1418,19 +1646,45 @@ public partial class MainWindow : Window, IDisposable
     private string CurrentSupportReport()
     {
         string version = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "developer build";
-        string profile = ProfileComboBox?.SelectedItem switch { Mo2Profile mo2 => mo2.Name, VortexProfileOption vortex => vortex.Name, ManualProfileOption manual => manual.Name, _ => string.Empty };
+        if (_scanAttempt is { } attempt)
+        {
+            DiagnosticAction[] actions = _sessionActions.Where(action => action.Operation.StartsWith("profile-scan", StringComparison.Ordinal)
+                || action.Operation == "archive-refresh" || ReferenceEquals(action, _archiveOperationReport)).ToArray();
+            string state = actions.LastOrDefault()?.Outcome switch
+            {
+                "failed" => "Scan failed",
+                "cancelled" => "Scan cancelled",
+                _ => _scanLocked ? "Scan in progress" : "Scan incomplete"
+            };
+            return DiagnosticReportBuilder.Build(version, attempt.ProfileName, state, "This attempt has no completed results.", actions,
+                string.Join(Environment.NewLine, actions.Where(action => action.Outcome == "failed").Select(action => action.Detail)), ManagerLabel(attempt.ManagerKind));
+        }
+        ManagerStartupSelection? selection = _committedSelection;
+        string profile = selection?.ProfileName ?? _receipt?.ProfileName ?? string.Empty;
         string status = WorkspaceStatusTextBlock?.Text ?? "Ready";
         string scan = _receipt is null ? "No scan has run." : Diagnostics(_receipt);
-        string errors = _diagnostics.ReadRecent();
-        return DiagnosticReportBuilder.Build(version, profile, status, scan, _sessionActions, errors, _managerKind.ToString());
+        string errors = string.Join(Environment.NewLine, _sessionActions.Where(action => action.Outcome == "failed").Select(action => action.Detail));
+        return DiagnosticReportBuilder.Build(version, profile, status, scan, _sessionActions, errors, ManagerLabel(selection?.ManagerKind ?? _managerKind));
     }
 
     private void UpdateSupportSurface()
     {
         if (DiagnosticsTextBox is null) return;
-        string status = WorkspaceStatusTextBlock?.Text ?? "Ready";
-        string scan = _receipt is null ? "No scan has run." : Diagnostics(_receipt);
-        DiagnosticsTextBox.Text = DiagnosticReportBuilder.BuildSessionView(status, scan, _sessionActions);
+        if (SupportTab.IsSelected)
+        {
+            DiagnosticsTextBox.Text = CurrentSupportReport();
+            if (_scanAttempt is { } attempt)
+                DiagnosticsSummaryTextBlock.Text = $"Latest attempt · {ManagerLabel(attempt.ManagerKind)} · {attempt.ProfileName}. Earlier scan results are excluded.";
+            else if (_receipt is { } scan)
+            {
+                int failures = scan.ArchiveFailures.Length + (scan.SourceFailures?.Length ?? 0) + scan.ArchiveXlFailures.Length;
+                DiagnosticsSummaryTextBlock.Text = $"Completed scan · {ManagerLabel(scan.ManagerKind)} · {scan.ProfileName} · Recorded scan issues {failures:N0}";
+            }
+            else DiagnosticsSummaryTextBlock.Text = "No scan has run. Reproduce a problem once, then copy the report below.";
+        }
+        if (BundleDescription is not null)
+            BundleDescription.Text = _receipt is null ? "Scan a profile to export its mod list and findings."
+                : $"Export HTML and JSON for the last completed scan of {_receipt.ProfileName} · {_receipt.ScannedAtUtc.ToLocalTime():g}. Includes mod names and findings. No source files.";
     }
 
     private void ArchiveOrderMouseDown(object sender, MouseButtonEventArgs e)
@@ -1440,7 +1694,7 @@ public partial class MainWindow : Window, IDisposable
         _archiveSelectionAtPress = [];
         _archivePressedWasSelected = false;
         _archiveSelectionModifier = false;
-        if (RejectArchiveMutationWhileBusy("archive-drag"))
+        if (_archiveNeedsRefresh || RejectArchiveMutationWhileBusy("archive-drag"))
         {
             return;
         }
@@ -1517,7 +1771,7 @@ public partial class MainWindow : Window, IDisposable
     private void ArchiveOrderDrop(object sender, DragEventArgs e)
     {
         StopArchiveDragScroll();
-        if (_scanLocked || _archiveOperationLocked) return;
+        if (_scanLocked || _archiveOperationLocked || _archiveNeedsRefresh) return;
         if (_draggedArchives.Length == 0) return;
         try
         {
@@ -1542,9 +1796,12 @@ public partial class MainWindow : Window, IDisposable
                 return;
             }
             RefreshArchiveRail();
+            ShowProposalStatus();
             RecordAction("archive-order-drag", "completed", $"Moved {moved.Length} archive{(moved.Length == 1 ? string.Empty : "s")}");
+            ProfileScanReceipt? owner = _receipt;
             Dispatcher.BeginInvoke(() =>
             {
+                if (!ReferenceEquals(owner, _receipt)) return;
                 SelectArchivesInLoadOrder(moved);
                 SetOverviewSelection(moved);
             });
@@ -1577,7 +1834,7 @@ public partial class MainWindow : Window, IDisposable
     private void ScrollArchiveOrderDuringDrag()
     {
         if (_archiveDragScrollLines == 0 || _draggedArchives.Length == 0) return;
-        _loadOrderScrollViewer ??= FindDescendant<ScrollViewer>(ArchiveOrderListBox);
+        if (_loadOrderScrollViewer is null) EnsureArchiveScrollbars();
         if (_loadOrderScrollViewer is null) return;
         ArchiveDragAutoScroll.Scroll(_loadOrderScrollViewer, _archiveDragScrollLines);
         RefreshArchiveDropCueAtPointer();
@@ -1586,7 +1843,7 @@ public partial class MainWindow : Window, IDisposable
     private void ArchiveOrderMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (!_archiveDragActive || _draggedArchives.Length == 0) return;
-        _loadOrderScrollViewer ??= FindDescendant<ScrollViewer>(ArchiveOrderListBox);
+        if (_loadOrderScrollViewer is null) EnsureArchiveScrollbars();
         if (_loadOrderScrollViewer is null) return;
         int lines = ArchiveDragAutoScroll.ConsumeWheelDelta(ref _archiveDragWheelRemainder, e.Delta);
         if (lines != 0)
@@ -1606,10 +1863,11 @@ public partial class MainWindow : Window, IDisposable
         if (item?.DataContext is ArchiveRailItem row) row.DropCue = ArchiveDropCueProjection.For(_workspace.ProposedOrder, _draggedArchives, row.ArchiveName);
     }
 
-    private bool MoveArchiveOrder(IReadOnlyList<string> archives, string target)
+    private bool MoveArchiveOrder(IReadOnlyList<string> archives, string target, ArchivePlacement? placement = null)
     {
         string[] before = _workspace.ProposedOrder.ToArray();
-        _workspace.MoveMany(archives, target);
+        if (placement is not null) _workspace.Place(archives, placement.Value, target);
+        else _workspace.MoveMany(archives, target);
         if (before.SequenceEqual(_workspace.ProposedOrder, StringComparer.OrdinalIgnoreCase)) return false;
         try
         {
@@ -1637,7 +1895,7 @@ public partial class MainWindow : Window, IDisposable
             _archivePreviewUnavailable = true;
             ApplyArchiveTreeFilter();
             ArchiveOrderEvidenceTitleTextBlock.Text = "Preview unavailable · order not applied";
-            ArchiveOrderEvidenceTextBlock.Text = _workspace.CanApply ? "The results still show the scanned order because an archive could not be read. Tick the acknowledgement box before applying a change whose full effects cannot be previewed." : "The conflict pane still shows the scanned order because an archive could not be read. Reset the proposal or fix that archive first.";
+            ArchiveOrderEvidenceTextBlock.Text = "The files below still show the last scan. " + reason;
             ArchiveOrderEvidenceTextBlock.Visibility = Visibility.Visible;
             ArchiveOrderEvidenceTitleTextBlock.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCEE0A"));
             ArchiveOrderEvidenceBorder.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#292600"));
@@ -1645,7 +1903,7 @@ public partial class MainWindow : Window, IDisposable
             return;
         }
         string[] effectiveOrder = ArchiveOverviewProjection.ComposeCombinedOrder(_workspace.ProposedOrder, _receipt.ArchiveOrder);
-        ArchiveConflictSummary[] summaries = ArchiveConflictPreview.Build(_archivePreviewResources, _receipt.ArchiveInventory, effectiveOrder, _receipt.ArchiveFailures);
+        ArchiveConflictSummary[] summaries = ArchiveResourceIndexBuilder.Build(_archivePreviewResources, _receipt.ArchiveInventory, effectiveOrder, _receipt.ArchiveFailures, unlistedArchives: _workspace.ProposedUnlisted);
         _previewingArchiveOrder = true;
         _archivePreviewUnavailable = false;
         _archiveTree.Load(summaries);
@@ -1653,6 +1911,11 @@ public partial class MainWindow : Window, IDisposable
         bool repairDraft = evidence?.IsRepairableLegacyOrder == true;
         ArchiveOrderEvidenceTitleTextBlock.Text = repairDraft ? "Previewing archive-order repair draft" : "Previewing unapplied order";
         ArchiveOrderEvidenceTextBlock.Text = repairDraft ? "The conflict pane is showing the complete repair draft. Review it, then apply to save and verify the repaired order." : "The conflict pane is showing the proposed order. Apply it to save the change.";
+        if (_workspace.ReturningToInherited)
+        {
+            ArchiveOrderEvidenceTitleTextBlock.Text = "Previewing removal · order still on disk";
+            ArchiveOrderEvidenceTextBlock.Text = "Check the resulting order and the file that will be removed. Reset preview to keep the current list.";
+        }
         ArchiveOrderEvidenceTextBlock.Visibility = Visibility.Visible;
         ArchiveOrderEvidenceTitleTextBlock.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FCEE0A"));
         ArchiveOrderEvidenceBorder.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#292600"));
@@ -1678,12 +1941,15 @@ public partial class MainWindow : Window, IDisposable
             ArchiveRelationshipPresentation.Apply(_archiveRailItems, _archiveTree.VisibleArchives, []);
             return;
         }
-        string[] effectiveOrder = ArchiveOverviewProjection.ComposeCombinedOrder(_workspace.ProposedOrder, _receipt.ArchiveOrder);
+        string[] effectiveOrder = _archiveNeedsRefresh ? _receipt.ArchiveOrder : ArchiveOverviewProjection.ComposeCombinedOrder(_workspace.ProposedOrder, _receipt.ArchiveOrder);
         string[] visibleOrder = _archiveTree.VisibleArchives.Select(value => value.ArchiveName).ToArray();
         ArchiveOrderEvidence? evidence = _receipt.ArchiveOrderEvidence;
         ArchiveOrderProblemLane unresolvedLane = evidence?.Kind == ArchiveOrderEvidenceKind.Unresolved && !(_previewingArchiveOrder && evidence.IsRepairableLegacyOrder) ? evidence.ProblemLane : ArchiveOrderProblemLane.None;
-        ArchiveOverviewEntry[] loadOrderEntries = ArchiveOverviewProjection.BuildRelationships(effectiveOrder, effectiveOrder, _archiveRelationshipResources, selected, unresolvedLane, evidence?.UnlistedArchives);
-        ArchiveOverviewEntry[] conflictEntries = ArchiveOverviewProjection.BuildRelationships(effectiveOrder, visibleOrder, _archiveRelationshipResources, selected, unresolvedLane, evidence?.UnlistedArchives);
+        string[]? unlisted = _previewingArchiveOrder ? _workspace.ProposedUnlisted : evidence?.UnlistedArchives;
+        ArchiveOverviewEntry[] loadOrderEntries = ArchiveOverviewProjection.BuildRelationships(effectiveOrder, effectiveOrder, _archiveRelationshipResources, selected, unresolvedLane, unlisted);
+        ArchiveOverviewEntry[] conflictEntries = effectiveOrder.SequenceEqual(visibleOrder, StringComparer.OrdinalIgnoreCase)
+            ? loadOrderEntries
+            : ArchiveOverviewProjection.BuildRelationships(effectiveOrder, visibleOrder, _archiveRelationshipResources, selected, unresolvedLane, unlisted);
         LoadOrderOverviewBar.Entries = loadOrderEntries;
         ConflictOverviewBar.Entries = conflictEntries;
         ArchiveRelationshipPresentation.Apply(_archiveRailItems, [], loadOrderEntries);
@@ -1694,13 +1960,35 @@ public partial class MainWindow : Window, IDisposable
     private void RefreshArchiveRail()
     {
         if (_receipt is null) return;
-        string[] order = ArchiveOverviewProjection.ComposeCombinedOrder(_workspace.ProposedOrder, _receipt.ArchiveOrder);
-        HashSet<string> unlisted = (_receipt.ArchiveOrderEvidence?.UnlistedArchives ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _archiveRailItems = order.Select(value => new ArchiveRailItem(value, unlisted.Contains(value))).ToArray();
-        ArchiveOrderListBox.ItemsSource = _archiveRailItems;
+        string[] order = _archiveNeedsRefresh ? _receipt.ArchiveOrder : ArchiveOverviewProjection.ComposeCombinedOrder(_workspace.ProposedOrder, _receipt.ArchiveOrder);
+        HashSet<string> unlisted = (!_archiveNeedsRefresh && _workspace.ReturningToInherited ? _workspace.ProposedUnlisted : _receipt.ArchiveOrderEvidence?.UnlistedArchives ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> providers = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ArchiveConflictSummary summary in _receipt.ArchiveSummaries ?? []) providers[summary.ArchiveName] = summary.Provider;
+        foreach (Mo2Archive archive in _receipt.ArchiveInventory ?? []) providers[archive.ArchiveName] = archive.Provider;
+        _archiveRailItems = order.Select((value, index) => new ArchiveRailItem(value, unlisted.Contains(value), index + 1, providers.GetValueOrDefault(value))).ToArray();
+        ArchiveListTitle.Text = _archiveNeedsRefresh ? "Earlier scan" : _workspace.HasPendingOrder ? $"Preview · {order.Length:N0} archives" : $"Load order · {order.Length:N0}";
+        ArchiveListEmpty.Visibility = order.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ArchiveSearchTextBox.IsEnabled = order.Length > 0;
+        string[] retained = _selectedArchiveNames.Intersect(order, StringComparer.OrdinalIgnoreCase).ToArray();
+        bool previous = _syncingArchiveSelection;
+        _syncingArchiveSelection = true;
+        try { ArchiveOrderListBox.ItemsSource = _archiveRailItems; }
+        finally { _syncingArchiveSelection = previous; }
+        _selectedArchiveNames = retained;
+        if (retained.Length > 0) SelectArchivesInLoadOrder(retained);
+        UpdateArchiveMatches();
+        UpdateArchiveSelectionControls();
     }
 
-    private void ConnectArchiveScrollbars(object sender, RoutedEventArgs e)
+    private void ArchiveContentVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is true && (_loadOrderScrollViewer is null || _conflictScrollViewer is null))
+            Dispatcher.BeginInvoke(EnsureArchiveScrollbars, DispatcherPriority.Loaded);
+    }
+
+    private void ConnectArchiveScrollbars(object sender, RoutedEventArgs e) => EnsureArchiveScrollbars();
+
+    private void EnsureArchiveScrollbars()
     {
         if (_loadOrderScrollViewer is null)
         {
@@ -1773,23 +2061,40 @@ public partial class MainWindow : Window, IDisposable
         finally { _syncingArchiveScrollbars = false; }
     }
 
+    private void ArchiveRowSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (sender is TreeViewItem { DataContext: ArchiveConflictNode node } row && e.HeightChanged)
+            node.ExpandedContentHeight = row.IsExpanded ? ((IHierarchicalVirtualizationAndScrollInfo)row).ItemDesiredSizes.PixelSize.Height : 0;
+    }
+
     private void ConflictTreeExtentChanged(object sender, RoutedEventArgs e) => Dispatcher.BeginInvoke(RefreshConflictMarkerPositions, DispatcherPriority.Loaded);
 
     private void RefreshConflictMarkerPositions()
     {
-        if (_conflictScrollViewer is null || ConflictOverviewBar.Entries.Count == 0) return;
+        IReadOnlyList<ArchiveConflictNode> visible = _archiveTree.VisibleArchives;
+        if (_conflictScrollViewer is null || ConflictOverviewBar.Entries.Count == 0 || visible.Count == 0) return;
         ArchiveConflictTreeView.UpdateLayout();
         double denominator = Math.Max(1, _conflictScrollViewer.ExtentHeight);
-        ConflictOverviewBar.Entries = ConflictOverviewBar.Entries.Select(entry =>
+        double rowHeight = Math.Max(1, (denominator - visible.Sum(node => node.ExpandedContentHeight)) / visible.Count);
+        double expanded = 0;
+        int next = 0;
+        IReadOnlyList<ArchiveOverviewEntry> entries = ConflictOverviewBar.Entries;
+        ArchiveOverviewEntry[] markers = new ArchiveOverviewEntry[entries.Count];
+        for (int i = 0; i < entries.Count; i++)
         {
-            ArchiveConflictNode? node = _archiveTree.Find(entry.ArchiveName);
-            if (node is null || ArchiveConflictTreeView.ItemContainerGenerator.ContainerFromItem(node) is not TreeViewItem item) return entry;
-            Point position = item.TranslatePoint(new Point(0, 0), _conflictScrollViewer);
-            double contentY = position.Y + _conflictScrollViewer.VerticalOffset;
-            ContentPresenter? header = FindDescendant<ContentPresenter>(item);
-            double headerHeight = Math.Max(1, header?.ActualHeight ?? item.FontSize * 2);
-            return entry with { TrackRatio = Math.Clamp(contentY / denominator, 0, 1), TrackSizeRatio = Math.Clamp(headerHeight / denominator, 0, 1) };
-        }).ToArray();
+            ArchiveOverviewEntry entry = entries[i];
+            if ((uint)entry.Position >= (uint)visible.Count || !visible[entry.Position].ArchiveName.Equals(entry.ArchiveName, StringComparison.OrdinalIgnoreCase)) return;
+            while (next < entry.Position) expanded += visible[next++].ExpandedContentHeight;
+            double contentY = rowHeight * entry.Position + expanded;
+            double headerHeight = rowHeight;
+            if (ArchiveConflictTreeView.ItemContainerGenerator.ContainerFromIndex(entry.Position) is TreeViewItem item)
+            {
+                contentY = item.TranslatePoint(new Point(), _conflictScrollViewer).Y + _conflictScrollViewer.VerticalOffset;
+                headerHeight = Math.Max(1, ((IHierarchicalVirtualizationAndScrollInfo)item).HeaderDesiredSizes.PixelSize.Height);
+            }
+            markers[i] = entry with { TrackRatio = Math.Clamp(contentY / denominator, 0, 1), TrackSizeRatio = Math.Clamp(headerHeight / denominator, 0, 1) };
+        }
+        ConflictOverviewBar.Entries = markers;
     }
 
     private static T? FindAncestor<T>(DependencyObject? source) where T : DependencyObject
@@ -1826,6 +2131,8 @@ public partial class MainWindow : Window, IDisposable
 
     public void Dispose()
     {
+        _discovery?.Cancel();
+        _searchCancellation?.Cancel();
         DisposeInvestigation();
         _codeComparisonWindow?.Close();
         _archiveDragActive = false;
@@ -1837,13 +2144,30 @@ public partial class MainWindow : Window, IDisposable
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        if (!_exportTask.IsCompleted)
+        {
+            e.Cancel = true;
+            WorkspaceStatusTextBlock.Text = "The support bundle is still being saved. Close Studio after it finishes.";
+            return;
+        }
+        if (_archiveOperationLocked || _applyingPendingOrderForClose)
+        {
+            e.Cancel = true;
+            WorkspaceStatusTextBlock.Text = "Wait for the archive operation to finish before closing.";
+            return;
+        }
         if (FlushInvestigationBeforeClose(e)) return;
-        if (_allowClose || !_workspace.CanReset && !_workspace.CanApply)
+        if (!_allowClose && HasPendingReviewDraft && !ConfirmDiscardReviewDrafts())
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (_allowClose || _archiveNeedsRefresh || !_workspace.HasPendingOrder)
         {
             base.OnClosing(e);
             return;
         }
-        if (_scanLocked || _archiveOperationLocked || _applyingPendingOrderForClose)
+        if (_scanLocked)
         {
             e.Cancel = true;
             return;
@@ -1871,21 +2195,13 @@ public partial class MainWindow : Window, IDisposable
     {
         if (_applyingPendingOrderForClose) return;
         _applyingPendingOrderForClose = true;
-        SetArchiveOperationLocked(true);
         try
         {
-            RecordAction("archive-order-close", "started", "Applying the pending archive order before exit");
-            await Task.Run(_workspace.ApplyOrder);
-            RecordAction("archive-order-close", "completed", "Pending archive order written and verified before exit");
+            if (!await RunArchiveChangeAsync(false, true)) return;
             _allowClose = true;
-            Close();
         }
-        catch (Exception exception)
-        {
-            ShowError("archive-order-close", exception);
-            _applyingPendingOrderForClose = false;
-            SetArchiveOperationLocked(false);
-        }
+        finally { _applyingPendingOrderForClose = false; }
+        Close();
     }
 
     protected override void OnClosed(EventArgs e)

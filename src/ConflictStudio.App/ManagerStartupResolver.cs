@@ -16,7 +16,8 @@ public sealed record ApplicationLaunchOptions(string? Manager, string? Root, str
         {
             string name = arguments[index];
             if (name is not ("--manager" or "--root" or "--profile" or "--vortex-context")) continue;
-            if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index])) throw new ArgumentException($"{name} requires a value.", nameof(arguments));
+            if (++index >= arguments.Count || string.IsNullOrWhiteSpace(arguments[index]) || arguments[index] is "--manager" or "--root" or "--profile" or "--vortex-context")
+                throw new ArgumentException($"{name} requires a value. For MO2, use --manager mo2 --profile current or enter the instance folder and select Scan.", nameof(arguments));
             string value = arguments[index];
             if (name == "--manager") manager = value;
             else if (name == "--root") root = value;
@@ -41,20 +42,16 @@ public sealed record ManualProfileOption(string Name, string GameRoot)
 
 public static class ManagerStartupResolver
 {
-    public static ManagerStartupSelection? ResolveMo2(ApplicationLaunchOptions options, string workingDirectory, string executablePath, WorkspacePreference? preference)
+    public static ManagerStartupSelection? ResolveMo2(ApplicationLaunchOptions options, string workingDirectory, string executablePath, WorkspacePreference? preference, Mo2ProfileWorkspaceViewModel? workspace = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (options.Manager is not null && !string.Equals(options.Manager, "mo2", StringComparison.OrdinalIgnoreCase)) return null;
-        Mo2LaunchContext? context = Mo2LaunchContextResolver.TryResolve(workingDirectory, executablePath, options.Root, preference?.Mo2Root);
+        Mo2LaunchContext? context = Mo2LaunchContextResolver.TryResolve(workingDirectory, executablePath, options.Root, preference?.ManagerKind == ModManagerKind.Mo2 ? preference.Mo2Root : null);
         if (context is null) return null;
         Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(context.Root);
-        string executableDirectory = Path.GetDirectoryName(Path.GetFullPath(executablePath))!;
-        if (IsWithin(paths.ModsRoot, executableDirectory)) throw new InvalidOperationException("Conflict Studio cannot run from the resolved MO2 mods directory. Install it as an MO2 tool outside mods.");
-        Mo2Profile[] profiles = Mo2ProfileDiscovery.Discover(context.Root);
-        string? requested = options.Profile is not null && !string.Equals(options.Profile, "current", StringComparison.OrdinalIgnoreCase) ? options.Profile : context.SelectedProfile;
-        if (requested is null && preference is not null && string.Equals(Path.GetFullPath(preference.Mo2Root), context.Root, StringComparison.OrdinalIgnoreCase)) requested = preference.ProfileName;
-        Mo2Profile? profile = requested is null ? profiles.Length == 1 ? profiles[0] : null : profiles.FirstOrDefault(value => string.Equals(value.Name, requested, StringComparison.OrdinalIgnoreCase));
-        if (profile is null && requested is not null) throw new InvalidOperationException($"The MO2 profile does not exist: {requested}");
+        workspace ??= new();
+        workspace.Discover(paths, executablePath, options.Profile, preference);
+        Mo2Profile? profile = workspace.SelectedProfile;
         return profile is null ? null : new ManagerStartupSelection(ModManagerKind.Mo2, context.Root, profile.Name, null, context.Evidence);
     }
 
@@ -84,9 +81,4 @@ public static class ManagerStartupResolver
         return new ManagerStartupSelection(ModManagerKind.Manual, fullRoot, "Deployed game", null, null);
     }
 
-    private static bool IsWithin(string root, string path)
-    {
-        string relative = Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(path));
-        return !Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
-    }
 }

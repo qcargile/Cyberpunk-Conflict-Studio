@@ -91,10 +91,11 @@ public static class InteractionReportBuilder
         ArgumentNullException.ThrowIfNull(runtimeWrites);
         ILookup<string, LuaCallbackEvidence> callbacksByTarget = luaCallbacks.ToLookup(value => value.Target, StringComparer.Ordinal);
         List<InteractionFinding> findings = [];
-        findings.AddRange(RedScriptInteractionAnalyzer.Analyze(inventory.RedScripts).Select(overlap => RedScriptFinding(overlap with
+        ILookup<string, RedScriptFlowEvidence> flowsByTarget = redScriptFlows.ToLookup(value => value.Target, StringComparer.Ordinal);
+        findings.AddRange(RedScriptInteractionAnalyzer.Analyze(inventory.RedScripts, redScriptFlows).Select(overlap => RedScriptFinding(overlap with
         {
             Precedence = SourcePrecedencePresentation.Restrict(overlap.Precedence, inventory.Failures, "RedScript")
-        })));
+        }, flowsByTarget[overlap.Target])));
         findings.AddRange(LuaInteractionAnalyzer.Analyze(inventory.LuaSources).Select(LuaFinding));
         findings.AddRange(CrossLanguageFindings(redScriptFlows, callbacksByTarget));
         findings.AddRange(tweakOverlaps.Select(overlap => TweakFinding(overlap with
@@ -159,7 +160,7 @@ public static class InteractionReportBuilder
         return parameters < 0 ? target : target[..parameters];
     }
 
-    private static InteractionFinding RedScriptFinding(RedScriptOverlap overlap)
+    private static InteractionFinding RedScriptFinding(RedScriptOverlap overlap, IEnumerable<RedScriptFlowEvidence> flows)
     {
         string[] providers = overlap.Hooks.Select(value => value.Provider).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (overlap.Kind == RedScriptOverlapKind.ExclusiveReplacement) return new InteractionFinding(overlap.Target, InteractionFindingKind.Exclusive, "Multiple active replacements declare exclusive source ownership of this method. " + SourcePrecedencePresentation.Describe(overlap.Precedence), providers) { RedScriptPrecedence = overlap.Precedence };
@@ -172,6 +173,9 @@ public static class InteractionReportBuilder
                 DeclarationEvidence = fields.Length == 0 ? null : fields
             };
         }
+        if (RedScriptFlowEvidenceAnalyzer.NeedsWrapperReview(flows))
+            return new InteractionFinding(overlap.Target, InteractionFindingKind.Review,
+                "A wrapper can change how often another implementation runs, or multiple wrappers alter its return value. Check the call chain and conditions in source.", providers);
         return new InteractionFinding(overlap.Target, InteractionFindingKind.Informational,
             "These declarations target the same method. Continuation markers alone do not establish conflicting behavior or compatibility.", providers);
     }

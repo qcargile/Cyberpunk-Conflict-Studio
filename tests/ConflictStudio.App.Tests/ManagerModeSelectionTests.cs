@@ -1,4 +1,5 @@
 using ConflictStudio.App;
+using ConflictStudio.Core;
 using System.IO;
 using System.Reflection;
 using System.Windows.Controls;
@@ -9,6 +10,55 @@ namespace ConflictStudio.App.Tests;
 [DoNotParallelize]
 public sealed class ManagerModeSelectionTests
 {
+    private static readonly string[] ProfileNames = ["Alpha", "Beta"];
+
+    [TestMethod]
+    public void EditingTheInstanceClearsSelectionAndAnAmbiguousScanWaitsForAChoice()
+    {
+        WithGameDirectory(true, (window, root) =>
+        {
+            Select(window, "Mo2");
+            string instance = Directory.CreateDirectory(Path.Combine(root, "instance")).FullName;
+            string ini = Path.Combine(instance, "ModOrganizer.ini");
+            File.WriteAllText(ini, string.Empty);
+            foreach (string name in ProfileNames)
+            {
+                string folder = Directory.CreateDirectory(Path.Combine(instance, "profiles", name)).FullName;
+                File.WriteAllText(Path.Combine(folder, "modlist.txt"), string.Empty);
+            }
+            TextBox location = Get<TextBox>(window, "Mo2RootTextBox");
+            ComboBox profiles = Get<ComboBox>(window, "ProfileComboBox");
+            location.Text = root;
+            profiles.ItemsSource = new[] { new Mo2Profile("Alpha", Path.Combine(root, "profiles", "Alpha", "modlist.txt")) };
+            profiles.SelectedIndex = 0;
+            location.Text = ini;
+            Assert.IsNull(profiles.SelectedItem);
+            Assert.AreEqual(0, profiles.Items.Count);
+            Get<Button>(window, "ScanProfileButton").RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent));
+            Assert.AreEqual(instance, location.Text);
+            Assert.AreEqual(2, profiles.Items.Count);
+            Assert.IsNull(profiles.SelectedItem);
+            StringAssert.Contains(Get<TextBlock>(window, "WorkspaceStatusTextBlock").Text, "Select the MO2 profile");
+            File.WriteAllText(ini, "selected_profile=@ByteArray(Alpha)");
+            Task restore = (Task)typeof(MainWindow).GetMethod("RestoreWorkspaceAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [new ApplicationLaunchOptions("mo2", ini, "Missing", null)])!;
+            Assert.IsTrue(restore.IsCompletedSuccessfully);
+            StringAssert.Contains(Get<TextBlock>(window, "WorkspaceStatusTextBlock").Text, "Missing");
+            Get<Button>(window, "ScanProfileButton").RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent));
+            Assert.IsNull(profiles.SelectedItem);
+            Assert.IsNull(new WorkspacePreferenceStore(Path.Combine(root, "state")).Load());
+            Task unresolved = (Task)typeof(MainWindow).GetMethod("RestoreWorkspaceAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [new ApplicationLaunchOptions("mo2", Path.Combine(root, "absent"), "Authoring", null)])!;
+            Assert.IsTrue(unresolved.IsCompletedSuccessfully);
+            location.Text = ini;
+            Get<Button>(window, "ScanProfileButton").RaiseEvent(new System.Windows.RoutedEventArgs(Button.ClickEvent));
+            Assert.IsNull(profiles.SelectedItem);
+            StringAssert.Contains(Get<TextBlock>(window, "WorkspaceStatusTextBlock").Text, "Authoring");
+            Directory.CreateDirectory(Path.Combine(instance, "profiles", "Authoring"));
+            File.WriteAllText(Path.Combine(instance, "profiles", "Authoring", "modlist.txt"), string.Empty);
+            Assert.AreEqual(true, typeof(MainWindow).GetMethod("DiscoverMo2Location", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [ini]));
+            Assert.AreEqual("Authoring", ((Mo2Profile)profiles.SelectedItem).Name);
+        });
+    }
+
     [TestMethod]
     [DataRow("", true)]
     [DataRow("", false)]

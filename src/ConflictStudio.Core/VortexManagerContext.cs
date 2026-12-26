@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text.Encodings.Web;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ConflictStudio.Core;
 
@@ -27,7 +29,8 @@ public sealed record VortexManagerContext(
     int RelevantDeploymentFileCount = 0,
     int UnmappedRelevantFileCount = 0,
     long BridgeRefreshMilliseconds = 0,
-    int TargetRelocatedFileCount = 0);
+    int TargetRelocatedFileCount = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool ArchiveOrderUnavailable = false);
 
 public sealed record VortexBridgeHeartbeat(int SchemaVersion, string ContextId, string ProfileId, DateTimeOffset HeartbeatAtUtc);
 
@@ -113,11 +116,15 @@ public static class VortexManagerContextStore
 
     private static void Validate(VortexManagerContext context)
     {
-        if (context.SchemaVersion != 1 || !IsSha256(context.ContextId) || context.CapturedAtUtc == default || context.CapturedAtUtc.Offset != TimeSpan.Zero || string.IsNullOrWhiteSpace(context.ProfileId) || string.IsNullOrWhiteSpace(context.ProfileName)) throw new InvalidDataException("The saved Vortex profile information has an unsupported format or missing or invalid profile details.");
+        if (context.SchemaVersion != 1) throw new InvalidDataException("Unsupported Vortex profile format. Install the extension from the same ZIP as Conflict Studio and restart Vortex.");
+        if (!IsSha256(context.ContextId) || context.CapturedAtUtc == default || context.CapturedAtUtc.Offset != TimeSpan.Zero || string.IsNullOrWhiteSpace(context.ProfileId) || string.IsNullOrWhiteSpace(context.ProfileName)) throw new InvalidDataException("The saved Vortex profile information has missing or invalid profile details.");
         if (context.HeartbeatAtUtc is DateTimeOffset heartbeat && (heartbeat == default || heartbeat.Offset != TimeSpan.Zero)) throw new InvalidDataException("The Vortex heartbeat timestamp is invalid.");
         if (!Path.IsPathRooted(context.GameRoot) || !Path.IsPathRooted(context.StagingRoot) || !Directory.Exists(context.GameRoot) || !Directory.Exists(context.StagingRoot)) throw new InvalidDataException("The saved Vortex game folder or mod staging folder has an invalid path or does not exist.");
         if (context.Providers is null || context.DeployedWinners is null || context.ArchiveOrder is null) throw new InvalidDataException("The saved Vortex profile information is missing its mod list, installed-file selections, or archive order.");
-        if (!string.Equals(context.ContextId, ComputeContextId(context), StringComparison.Ordinal)) throw new InvalidDataException("The saved Vortex profile information does not match its verification code. Refresh it through the Conflict Studio extension in Vortex.");
+        if (context.ArchiveOrderUnavailable && (context.ArchiveOrder.Length != 0 || context.ArchiveOrderSha256 is not null))
+            throw new InvalidDataException("The Vortex profile reports both an unreadable archive list and a saved order.");
+        if (context.Providers.Any(provider => provider is null || string.IsNullOrWhiteSpace(provider.RootPath))) throw new InvalidDataException("A Vortex mod has no staging path.");
+        if (!string.Equals(context.ContextId, ComputeContextId(context), StringComparison.Ordinal)) throw new InvalidDataException("The saved Vortex profile information does not match its verification code. Refresh the profile in Vortex. If this repeats, install the extension from the same ZIP as Conflict Studio and restart Vortex.");
         if (context.DeploymentFileCount < 0 || context.RelevantDeploymentFileCount < 0 || context.UnmappedRelevantFileCount < 0 || context.BridgeRefreshMilliseconds < 0 || context.TargetRelocatedFileCount < 0) throw new InvalidDataException("The Vortex deployment metrics are invalid.");
         if (context.DeploymentInventoryComplete && (context.RelevantDeploymentFileCount > context.DeploymentFileCount || context.UnmappedRelevantFileCount > context.RelevantDeploymentFileCount || context.DeployedWinners.Count > context.RelevantDeploymentFileCount || context.TargetRelocatedFileCount > context.UnmappedRelevantFileCount)) throw new InvalidDataException("The Vortex deployment counts are inconsistent.");
         HashSet<string> providerIds = new(StringComparer.OrdinalIgnoreCase);
@@ -168,6 +175,7 @@ public static class VortexManagerContextStore
             foreach (string archive in context.ArchiveOrder) writer.WriteStringValue(archive);
             writer.WriteEndArray();
             writer.WriteString("archiveOrderSha256", context.ArchiveOrderSha256);
+            if (context.ArchiveOrderUnavailable) writer.WriteBoolean("archiveOrderUnavailable", true);
             writer.WriteBoolean("deploymentInventoryComplete", context.DeploymentInventoryComplete);
             writer.WriteNumber("deploymentFileCount", context.DeploymentFileCount);
             writer.WriteNumber("relevantDeploymentFileCount", context.RelevantDeploymentFileCount);
@@ -175,7 +183,17 @@ public static class VortexManagerContextStore
             writer.WriteNumber("targetRelocatedFileCount", context.TargetRelocatedFileCount);
             writer.WriteEndObject();
         }
-        return Convert.ToHexStringLower(SHA256.HashData(content.ToArray()));
+        ReadOnlySpan<byte> json = content.GetBuffer().AsSpan(0, checked((int)content.Length));
+        if (json.IndexOf("\\u"u8) < 0) return Convert.ToHexStringLower(SHA256.HashData(json));
+        string identity = Regex.Replace(Encoding.UTF8.GetString(json), @"\\(?:u[0-9a-fA-F]{4}|.)", JsonStringifyEscape);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
+    }
+
+    private static string JsonStringifyEscape(Match escape)
+    {
+        if (escape.Length == 2) return escape.Value;
+        char value = (char)int.Parse(escape.ValueSpan[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+        return value < ' ' ? escape.Value.ToLowerInvariant() : value.ToString();
     }
 
     private static bool IsWithin(string root, string path)

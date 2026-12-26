@@ -18,7 +18,6 @@ public partial class MainWindow
     private bool _closingForWrites;
     private bool _skipCloseFlush;
     private bool _userStateWriteFailed;
-    private int _viewChangeRevision;
     internal Task PendingUserStateWrites => Task.WhenAll(_viewSaveTask, _noteSaveTask, _baselineWriteTask);
     private static readonly double[] DefaultColumnWidths = [245, 320, 150, 520, 420, 320];
     private static readonly string[] ColumnSortMembers = ["AnalysisLabel", "ProofLabel", "SurfaceLabel", "Target", "ProviderSummary", "FilesSummary"];
@@ -38,17 +37,19 @@ public partial class MainWindow
         CodeDetailSplitter.DragCompleted += (_, _) => ScheduleViewSave();
         CodeSummaryExpander.Expanded += (_, _) => ScheduleViewSave();
         CodeSummaryExpander.Collapsed += (_, _) => ScheduleViewSave();
-        MainTabControl.SelectionChanged += (_, e) => { if (ReferenceEquals(e.Source, MainTabControl)) ScheduleViewSave(); };
         _viewInitialized = true;
     }
 
-    private void ViewGeometryChanged(object? sender, EventArgs e) => ScheduleViewSave();
+    private void ViewGeometryChanged(object? sender, EventArgs e)
+    {
+        if (sender is DataGridColumn { Width.IsStar: true } && _historyBusy) return;
+        ScheduleViewSave();
+    }
 
     private void ScheduleViewSave()
     {
         if (!_viewInitialized || _restoringView || _investigationClosed || _receipt?.InstallationId is null) return;
         _viewDirty = true;
-        _viewChangeRevision++;
         _viewSaveTimer.Stop();
         _viewSaveTimer.Start();
     }
@@ -83,12 +84,12 @@ public partial class MainWindow
     private ProfileViewState CaptureProfileView(ProfileScanReceipt receipt)
     {
         Grid grid = (Grid)CodeDetailSplitter.Parent;
-        double height = grid.RowDefinitions[3].ActualHeight + grid.RowDefinitions[5].ActualHeight;
+        double totalWidth = grid.ColumnDefinitions[0].Width.Value + grid.ColumnDefinitions[2].Width.Value;
         SortDescription[] sort = CurrentCodeSort();
         ProfileColumnState[] columns = WorkQueueDataGrid.Columns.Select((column, index) =>
         {
             int priority = Array.FindIndex(sort, value => value.PropertyName == column.SortMemberPath);
-            double width = column.ActualWidth > 0 ? column.ActualWidth : column.Width.Value;
+            double width = column.Width.IsStar ? DefaultColumnWidths[index] : column.Width.Value;
             return new ProfileColumnState(ProfileViewStateStore.CodeColumnKeys[index], width, column.Visibility == Visibility.Visible, priority >= 0 ? sort[priority].Direction.ToString() : null, Math.Max(0, priority));
         }).ToArray();
         return new ProfileViewState(receipt.ManagerKind, receipt.InstallationId!, receipt.ProfileName)
@@ -103,9 +104,8 @@ public partial class MainWindow
             ShowNonConflictingFiles = ShowNonConflictingFilesCheckBox.IsChecked == true,
             OnlyConflictingArchives = OnlyConflictingArchivesCheckBox.IsChecked == true,
             Columns = columns,
-            CodeDetailFraction = height > 0 ? grid.RowDefinitions[5].ActualHeight / height : 0.6,
+            CodeDetailFraction = totalWidth > 0 ? grid.ColumnDefinitions[2].Width.Value / totalWidth : 0.4,
             SummaryExpanded = CodeSummaryExpander.IsExpanded,
-            SelectedTab = MainTabControl.SelectedIndex,
             HistoryReference = SelectedTag(HistoryReferenceComboBox, "previous"),
             HistoryFilter = SelectedTag(HistoryFilterComboBox, "Changes")
         };
@@ -151,15 +151,18 @@ public partial class MainWindow
             {
                 DataGridColumn column = WorkQueueDataGrid.Columns[index];
                 ProfileColumnState? saved = state.Columns.FirstOrDefault(value => value.Key == ProfileViewStateStore.CodeColumnKeys[index]);
-                column.Width = saved?.Width ?? DefaultColumnWidths[index];
-                column.Visibility = saved?.Visible == false ? Visibility.Collapsed : Visibility.Visible;
+                bool mainColumn = index is 0 or 3 or 4;
+                column.Width = mainColumn && (saved is null || saved.Width == DefaultColumnWidths[index])
+                    ? new DataGridLength(index == 0 ? 1.05 : 1, DataGridLengthUnitType.Star)
+                    : new DataGridLength(saved?.Width ?? DefaultColumnWidths[index]);
+                column.Visibility = (saved?.Visible ?? mainColumn) ? Visibility.Visible : Visibility.Collapsed;
             }
             if (WorkQueueDataGrid.Columns.All(column => column.Visibility != Visibility.Visible)) WorkQueueDataGrid.Columns[3].Visibility = Visibility.Visible;
             Grid grid = (Grid)CodeDetailSplitter.Parent;
-            grid.RowDefinitions[3].Height = new GridLength(1 - state.CodeDetailFraction, GridUnitType.Star);
-            grid.RowDefinitions[5].Height = new GridLength(state.CodeDetailFraction, GridUnitType.Star);
+            double fraction = state.Columns.Length == 0 ? 0.4 : state.CodeDetailFraction;
+            grid.ColumnDefinitions[0].Width = new GridLength(1 - fraction, GridUnitType.Star);
+            grid.ColumnDefinitions[2].Width = new GridLength(fraction, GridUnitType.Star);
             CodeSummaryExpander.IsExpanded = state.SummaryExpanded;
-            MainTabControl.SelectedIndex = state.SelectedTab;
             SelectTag(HistoryReferenceComboBox, state.HistoryReference);
             SelectTag(HistoryFilterComboBox, state.HistoryFilter);
             ApplyQueueFilter();
@@ -194,8 +197,7 @@ public partial class MainWindow
         ProfileScanReceipt receipt = _receipt;
         _viewSaveTimer.Stop();
         _viewDirty = false;
-        _viewChangeRevision++;
-        ApplyProfileView(new ProfileViewState(receipt.ManagerKind, installation, receipt.ProfileName) { SelectedTab = MainTabControl.SelectedIndex });
+        ApplyProfileView(new ProfileViewState(receipt.ManagerKind, installation, receipt.ProfileName));
         _historyTask = RefreshHistoryComparisonAsync();
         Task<bool> write = _viewSaveTask.ContinueWith(_ => _viewStateStore.TryDelete(receipt.ManagerKind, installation, receipt.ProfileName), TaskScheduler.Default);
         _viewSaveTask = write;
@@ -221,6 +223,7 @@ public partial class MainWindow
     {
         try { await writes; }
         catch (Exception exception) { _diagnostics.TryWrite("investigation-close", exception); _userStateWriteFailed = true; }
+        await Dispatcher.Yield(DispatcherPriority.Background);
         if (_investigationClosed) return;
         IsEnabled = true;
         _closingForWrites = false;

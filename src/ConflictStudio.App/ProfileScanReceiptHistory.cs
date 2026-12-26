@@ -72,11 +72,13 @@ public sealed record ProfileScanReceiptHistory(ProfileScanReceipt? Receipt, stri
     }
 }
 
-public sealed record ProfileScanReceiptPersistenceResult(ProfileScanDrift? Drift, bool InvalidHistory, bool IncompatibleHistory, string? PreservedInvalidPath, string TimestampedScanPath, bool LatestReplaced, ProfileScanReceipt? PreviousReceipt = null);
+public sealed record ProfileScanReceiptPersistenceResult(ProfileScanDrift? Drift, bool InvalidHistory, bool IncompatibleHistory, string? PreservedInvalidPath, string TimestampedScanPath, bool LatestReplaced, ProfileScanReceipt? PreviousReceipt = null, string? CleanupWarning = null);
 
 public static class ProfileScanReceiptPersistence
 {
-    private static readonly JsonSerializerOptions DriftJsonOptions = new() { WriteIndented = true };
+    private static readonly string[] DriftFields = typeof(ProfileScanDrift).GetProperties().Select(field => field.Name).ToArray();
+    private const string Stamp = "yyyyMMddTHHmmssfffffffZ";
+    private const string LegacyStamp = "yyyyMMddTHHmmssfffZ";
 
     public static ProfileScanReceiptPersistenceResult Save(string directory, ProfileScanReceipt receipt, Func<string, string, ProfileScanReceiptHistory>? readHistory = null, CancellationToken cancellationToken = default)
     {
@@ -113,53 +115,159 @@ public static class ProfileScanReceiptPersistence
     private static ProfileScanReceiptPersistenceResult SaveLocked(string fullDirectory, ProfileScanReceipt receipt, Func<string, string, ProfileScanReceiptHistory>? readHistory)
     {
         string latestPath = Path.Combine(fullDirectory, "latest.json");
-        string stamp = receipt.ScannedAtUtc.ToString("yyyyMMddTHHmmssfffZ", System.Globalization.CultureInfo.InvariantCulture);
-        string timestampedPath = Path.Combine(fullDirectory, "scan-" + stamp + ".json");
-        Directory.CreateDirectory(fullDirectory);
-        ProfileScanReceiptStore.Write(timestampedPath, receipt);
-        ProfileScanDrift? drift = null;
-        bool invalidHistory = false;
-        bool incompatibleHistory = false;
-        string? preservedInvalidPath = null;
-        ProfileScanReceipt? previousReceipt = null;
-        bool replaceLatest = true;
+        string stamp = receipt.ScannedAtUtc.ToString(Stamp, System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
+        string timestampedPath = Path.Combine(fullDirectory, "scan-" + stamp + ".json.gz");
+        ProfileScanReceiptStore.Write(timestampedPath, receipt, overwrite: false);
+
+        ProfileScanReceiptHistory legacy = new(null, null, false);
+        bool incompatible = false;
+        string? warning = null;
+        List<(DateTimeOffset Date, string Path)> scans = [(receipt.ScannedAtUtc, timestampedPath)];
         if (File.Exists(latestPath))
         {
             string preservedPath = Path.Combine(fullDirectory, "invalid-latest-" + stamp + ".json");
-            ProfileScanReceiptHistory history = (readHistory ?? ProfileScanReceiptHistory.ReadOrPreserveInvalid)(latestPath, preservedPath);
-            invalidHistory = history.InvalidHistory;
-            preservedInvalidPath = history.PreservedInvalidPath;
-            replaceLatest = history.CanReplaceLatest;
-            if (history.Receipt is not null)
+            legacy = (readHistory ?? ProfileScanReceiptHistory.ReadOrPreserveInvalid)(latestPath, preservedPath);
+            if (legacy.Receipt is { } latest && !SameProfile(latest, receipt))
             {
-                if (history.Receipt.ScannedAtUtc > receipt.ScannedAtUtc)
-                {
-                    replaceLatest = false;
-                }
-                else try
-                {
-                    drift = ProfileScanDriftAnalyzer.Compare(history.Receipt, receipt);
-                    previousReceipt = history.Receipt;
-                    File.WriteAllText(Path.Combine(fullDirectory, "drift-" + stamp + ".json"), JsonSerializer.Serialize(drift, DriftJsonOptions));
-                }
-                catch (ArgumentException)
-                {
-                    history = ProfileScanReceiptHistory.PreserveIncompatible(latestPath, preservedPath);
-                    invalidHistory = true;
-                    incompatibleHistory = true;
-                    preservedInvalidPath = history.PreservedInvalidPath;
-                    replaceLatest = history.CanReplaceLatest;
-                }
+                incompatible = true;
+                legacy = ProfileScanReceiptHistory.PreserveIncompatible(latestPath, preservedPath);
             }
         }
-        if (replaceLatest) ProfileScanReceiptStore.Write(latestPath, receipt);
-        RetainNewest(fullDirectory, "scan-*.json", 2);
-        RetainNewest(fullDirectory, "drift-*.json", 2);
-        return new ProfileScanReceiptPersistenceResult(drift, invalidHistory, incompatibleHistory, preservedInvalidPath, timestampedPath, replaceLatest, previousReceipt);
+
+        ProfileScanReceipt? previous = null;
+        ProfileScanDrift? drift = null;
+        bool IncludeComparable(ProfileScanReceipt candidate, string path)
+        {
+            ProfileScanDrift comparison;
+            try { comparison = ProfileScanDriftAnalyzer.Compare(candidate, receipt); }
+            catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or NullReferenceException or IndexOutOfRangeException or KeyNotFoundException)
+            {
+                warning ??= $"Kept {Path.GetFileName(path)} because its scan data could not be compared. {exception.Message}";
+                return false;
+            }
+            scans.Add((candidate.ScannedAtUtc, path));
+            if (previous is null || candidate.ScannedAtUtc > previous.ScannedAtUtc)
+            {
+                previous = candidate;
+                drift = comparison;
+            }
+            return true;
+        }
+        bool usableLatest = legacy.Receipt is not null && IncludeComparable(legacy.Receipt, latestPath);
+        foreach (string path in Directory.EnumerateFiles(fullDirectory, "scan-*.json*"))
+        {
+            if (path == timestampedPath || !TryDate(path, "scan-", out DateTimeOffset date)) continue;
+            try
+            {
+                ProfileScanReceipt candidate = ProfileScanReceiptStore.Read(path);
+                if (!SameProfile(candidate, receipt) || !MatchesStamp(candidate.ScannedAtUtc, date, path)) continue;
+                if (usableLatest && legacy.Receipt?.ScannedAtUtc == candidate.ScannedAtUtc && SameBytes(latestPath, path))
+                {
+                    File.Delete(path);
+                    continue;
+                }
+                IncludeComparable(candidate, path);
+            }
+            catch (Exception exception) when (exception is ProfileScanReceiptException or IOException or UnauthorizedAccessException)
+            {
+                warning ??= $"Kept {Path.GetFileName(path)}. {exception.Message}";
+            }
+        }
+
+        bool replaceLatest = legacy.CanReplaceLatest && (previous is null || previous.ScannedAtUtc <= receipt.ScannedAtUtc);
+        if (!replaceLatest)
+        {
+            previous = null;
+            drift = null;
+        }
+        RemoveOlder(scans, ref warning);
+        if (drift is not null)
+        {
+            try
+            {
+                string driftPath = Path.Combine(fullDirectory, "drift-" + stamp + ".json");
+                string temporary = driftPath + ".tmp";
+                try
+                {
+                    using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        JsonSerializer.Serialize(stream, drift);
+                        stream.Flush(true);
+                    }
+                    File.Move(temporary, driftPath);
+                }
+                finally { File.Delete(temporary); }
+                RetainDrifts(fullDirectory, ref warning);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                warning ??= "Could not update scan differences. " + exception.Message;
+            }
+        }
+        return new ProfileScanReceiptPersistenceResult(drift, legacy.InvalidHistory, incompatible, legacy.PreservedInvalidPath, timestampedPath, replaceLatest, previous, warning);
     }
 
-    private static void RetainNewest(string directory, string pattern, int count)
+    private static bool SameProfile(ProfileScanReceipt candidate, ProfileScanReceipt receipt)
+        => candidate.ManagerKind == receipt.ManagerKind && candidate.ProfileName == receipt.ProfileName
+            && !string.IsNullOrWhiteSpace(candidate.InstallationId) && candidate.InstallationId == receipt.InstallationId;
+
+    private static bool SameBytes(string left, string right)
     {
-        foreach (string path in Directory.EnumerateFiles(directory, pattern).OrderByDescending(Path.GetFileName, StringComparer.Ordinal).Skip(count)) File.Delete(path);
+        using FileStream first = File.OpenRead(left);
+        using FileStream second = File.OpenRead(right);
+        return first.Length == second.Length && SHA256.HashData(first).AsSpan().SequenceEqual(SHA256.HashData(second));
+    }
+
+    private static bool MatchesStamp(DateTimeOffset timestamp, DateTimeOffset date, string path)
+        => path.EndsWith(".gz", StringComparison.Ordinal) ? timestamp == date : timestamp.AddTicks(-(timestamp.Ticks % TimeSpan.TicksPerMillisecond)) == date;
+
+    private static bool TryDate(string path, string prefix, out DateTimeOffset date)
+    {
+        date = default;
+        string name = Path.GetFileName(path);
+        if (!name.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        bool compressed = name.EndsWith(".json.gz", StringComparison.Ordinal);
+        if (!compressed && !name.EndsWith(".json", StringComparison.Ordinal)) return false;
+        string stem = name[prefix.Length..^(compressed ? 8 : 5)];
+        int separator = stem.IndexOf('-');
+        if (separator >= 0 && !Guid.TryParseExact(stem[(separator + 1)..], "N", out _)) return false;
+        if (prefix == "scan-" && compressed != (separator >= 0)) return false;
+        return DateTimeOffset.TryParseExact(separator < 0 ? stem : stem[..separator], separator < 0 ? LegacyStamp : Stamp,
+            System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out date);
+    }
+
+    private static void RemoveOlder(List<(DateTimeOffset Date, string Path)> scans, ref string? warning)
+    {
+        foreach (var obsolete in scans.OrderByDescending(scan => scan.Date).Skip(2))
+        {
+            try { File.Delete(obsolete.Path); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                warning ??= $"Could not remove {Path.GetFileName(obsolete.Path)}. {exception.Message}";
+            }
+        }
+    }
+
+    private static void RetainDrifts(string directory, ref string? warning)
+    {
+        List<(DateTimeOffset Date, string Path)> drifts = [];
+        foreach (string path in Directory.EnumerateFiles(directory, "drift-*.json"))
+        {
+            if (!TryDate(path, "drift-", out DateTimeOffset date)) continue;
+            try
+            {
+                using FileStream stream = File.OpenRead(path);
+                using JsonDocument document = JsonDocument.Parse(stream);
+                JsonElement root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == DriftFields.Length &&
+                    DriftFields.All(field => root.TryGetProperty(field, out JsonElement value) && value.ValueKind == JsonValueKind.Array))
+                    drifts.Add((date, path));
+            }
+            catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+            {
+                warning ??= $"Kept {Path.GetFileName(path)}. {exception.Message}";
+            }
+        }
+        RemoveOlder(drifts, ref warning);
     }
 }

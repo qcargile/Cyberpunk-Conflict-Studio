@@ -23,7 +23,7 @@ public sealed record ScanCoveragePresentation(string Summary, string Details)
         details.Add($"ArchiveXL unsupported operations: {receipt.ArchiveXlFailures.Count(value => value.Kind == ArchiveXlFailureKind.Coverage):N0}");
         details.AddRange(coverage.Limitations);
         int issues = receipt.ArchiveFailures.Length + (receipt.SourceFailures?.Length ?? 0) + receipt.ArchiveXlFailures.Length;
-        if (issues > 0) details.Add($"{issues:N0} recorded scan issues are available under Support and the Scan problems filter.");
+        if (issues > 0) details.Add($"Support lists all {issues:N0} recorded input issues. The Diagnostics filter shows the subset available for investigation.");
         string manager = receipt.DeploymentFresh ? string.Empty : " · limited manager evidence";
         return new ScanCoveragePresentation($"Scan coverage: {coverage.Sources.Sum(value => value.AnalyzedFiles):N0} files included · {coverage.UnsupportedTweakFiles:N0} unsupported · {coverage.DynamicCallbacks:N0} dynamic callbacks · {coverage.UnreadableInputs + receipt.ArchiveFailures.Length:N0} unreadable · {receipt.ArchiveXlFailures.Length:N0} ArchiveXL issues{manager}", string.Join(Environment.NewLine, details));
     }

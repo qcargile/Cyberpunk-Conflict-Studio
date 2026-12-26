@@ -79,7 +79,7 @@ public static class ArchiveRelationshipProjection
             || lane == ArchiveOrderProblemLane.Redmod && selectedRedmod && otherRedmod;
     }
 
-    private static bool UnlistedRelationshipIsUnresolved(string selectedArchive, string otherArchive, HashSet<string> unlistedArchives)
+    public static bool UnlistedRelationshipIsUnresolved(string selectedArchive, string otherArchive, IReadOnlySet<string> unlistedArchives)
         => !selectedArchive.StartsWith("REDmod/", StringComparison.OrdinalIgnoreCase)
             && !otherArchive.StartsWith("REDmod/", StringComparison.OrdinalIgnoreCase)
             && unlistedArchives.Contains(selectedArchive)

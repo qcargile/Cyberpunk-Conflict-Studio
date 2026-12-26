@@ -32,7 +32,8 @@ public static class ProfileScanDriftAnalyzer
         Delta<ResourceConflict> resources = Difference(previous.ResourceConflicts, current.ResourceConflicts, value => value.ResourceHash.ToString(System.Globalization.CultureInfo.InvariantCulture), ResourceEvidence);
         Delta<VirtualFileShadow> shadows = Difference(previous.VirtualFileShadows, current.VirtualFileShadows, value => value.RelativePath, ShadowEvidence);
         Delta<InteractionFinding> findings = Difference(previous.InteractionFindings, current.InteractionFindings, value => value.Target, FindingEvidence);
-        Delta<ConflictWorkItem> workItems = Difference(ConflictWorkQueueBuilder.Build(previous, []), ConflictWorkQueueBuilder.Build(current, []), value => value.Surface + "|" + value.Target, value => value.EvidenceSha256);
+        Delta<ConflictWorkItem> workItems = Difference(ConflictWorkQueueBuilder.Build(previous, []), ConflictWorkQueueBuilder.Build(current, []),
+            value => value.Surface + "|" + (value.ResourceHash?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? value.Target), value => value.EvidenceSha256);
         return new ProfileScanDrift(
             resources.Added,
             resources.Removed,

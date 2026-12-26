@@ -14,6 +14,7 @@ public static class ArchiveOrderGuidance
         }
         if (evidence.IsRepairableLegacyOrder) return "Review repair draft";
         if (evidence.IncompleteArchiveLane != ArchiveOrderProblemLane.None) return "Show scan details";
+        if (evidence.RedmodOrderUnreadable) return "Show repair steps";
         return evidence.ProblemLane switch
         {
             ArchiveOrderProblemLane.Redmod => "Show REDmod deployment steps",
@@ -51,32 +52,8 @@ public static class ArchiveOrderGuidance
     }
 
     internal static string Summary(ArchiveOrderEvidence evidence, ModManagerKind managerKind)
-    {
-        ArgumentNullException.ThrowIfNull(evidence);
-        if (evidence.IsRepairableLegacyOrder) return "Review the repair draft before saving. Nothing has been written yet.";
-        if (evidence.Kind == ArchiveOrderEvidenceKind.Unresolved) return Instruction(evidence, managerKind);
-        if (evidence.UnlistedArchives.Length > 0)
-        {
-            string cleanup = evidence.IgnoredEntries.Length > 0 && !evidence.PreserveInactiveArchives ? " Saving also removes inactive entries; see details." : string.Empty;
-            return "These archives are shown after your saved archives. Your existing order is preserved. Find them to choose their positions, then review and apply when ready." + cleanup;
-        }
-        if (evidence.IgnoredEntries.Length > 0 && !evidence.PreserveInactiveArchives) return "Inactive entries do not affect the current results. Review the proposed cleanup before applying it.";
-        return "Your current archive order is shown below. Scanning does not save load-order changes.";
-    }
+        => Instruction(evidence, managerKind);
 
     public static string Instruction(ArchiveOrderEvidence evidence, ModManagerKind managerKind = ModManagerKind.Mo2)
-    {
-        ArgumentNullException.ThrowIfNull(evidence);
-        if (evidence.IsRepairableLegacyOrder) return "Review the complete repair draft, adjust it if needed, then apply and verify it.";
-        if (evidence.IncompleteArchiveLane != ArchiveOrderProblemLane.None) return "Fix the named unreadable or missing archive input, then re-check conflicts.";
-        if (managerKind == ModManagerKind.Vortex && evidence.ProblemLane is ArchiveOrderProblemLane.Redmod or ArchiveOrderProblemLane.Combined) return evidence.ProblemLane == ArchiveOrderProblemLane.Combined ? "Repair the named legacy archive-order entries, deploy the active Vortex profile, then re-check conflicts." : "Deploy the active Vortex profile, then re-check conflicts.";
-        if (managerKind == ModManagerKind.Manual && evidence.ProblemLane is ArchiveOrderProblemLane.Redmod or ArchiveOrderProblemLane.Combined) return evidence.ProblemLane == ArchiveOrderProblemLane.Combined ? "Repair the named legacy archive-order entries, deploy REDmods with REDlauncher or REDmod, then re-check conflicts." : "Deploy REDmods with REDlauncher or REDmod, then re-check conflicts.";
-        return evidence.ProblemLane switch
-        {
-            ArchiveOrderProblemLane.Redmod => "Re-deploy REDmods from this active MO2 profile, then re-check conflicts.",
-            ArchiveOrderProblemLane.Combined => "Repair the named legacy archive-order entries and re-deploy REDmods, then re-check conflicts.",
-            ArchiveOrderProblemLane.Legacy => "Add every named active archive once to the legacy load order, then re-check conflicts.",
-            _ => "Run the profile scan again. If this remains, copy the support report."
-        };
-    }
+        => ArchiveOrderRecovery.Instruction(evidence, managerKind);
 }

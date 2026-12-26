@@ -52,6 +52,12 @@ public sealed record ProfileScanReceipt(
     public DeploymentProvider[] SourceProviders { get; init; } = [];
 
     [System.Text.Json.Serialization.JsonIgnore]
+    public DeploymentFileEntry[] DiscoveredFiles { get; init; } = [];
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? VortexContextId { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
     public CodeSourceEvidence[] CodeEvidence { get; init; } = [];
 
     [System.Text.Json.Serialization.JsonIgnore]
@@ -61,7 +67,7 @@ public sealed record ProfileScanReceipt(
 public static class ProfileScanCoordinator
 {
     private const int PackedAnalysisSchema = 1;
-    private const int CodeAnalysisSchema = 10;
+    private const int CodeAnalysisSchema = 11;
 
     public static ProfileScanReceipt Scan(string mo2Root, Mo2Profile profile, DateTimeOffset scannedAtUtc)
         => Scan(mo2Root, profile, scannedAtUtc, null, CancellationToken.None);
@@ -122,6 +128,9 @@ public static class ProfileScanCoordinator
     private static PreparedProfileScan PrepareMo2(string mo2Root, Mo2Profile profile, IProgress<ScanProgress>? progress, string? vortexContextPath, string fingerprintCache, bool forceFingerprint, CancellationToken cancellationToken)
     {
         Mo2InstancePaths instancePaths = Mo2InstancePathResolver.Resolve(mo2Root);
+        cancellationToken.ThrowIfCancellationRequested();
+        Mo2ProfileDiscovery.RequireMembership(instancePaths, profile.ModlistPath, profile.Name);
+        mo2Root = instancePaths.Root;
         CrossManagerGuardBinding? crossManagerBinding = null;
         if (instancePaths.GameRoot is not null)
         {
@@ -191,7 +200,11 @@ public static class ProfileScanCoordinator
         progress?.Report(new ScanProgress("deployment · indexing archives", 1, 4));
         VortexManagerContext scanContext = managerEvidenceReliable ? context : context with { DeploymentFresh = false, Providers = [], DeployedWinners = [] };
         VortexMovedFiles movedFiles = VortexMovedFiles.Capture(scanContext, cancellationToken);
-        Mo2ArchiveProfile legacyArchives = VortexArchiveProfileScanner.Scan(scanContext, progress, movedFiles, cancellationToken);
+        string? deploymentIssue = managerEvidenceReliable ? null
+            : !bridgeLive ? "The Vortex bridge is offline or stale. Only deployed game files were scanned. Open Vortex and refresh the profile."
+            : missingProviders.Length > 0 ? "At least one active Vortex staging folder is missing. Reinstall or remove the named provider, deploy, and refresh."
+            : VortexArchiveProfileScanner.DeploymentIssue(context);
+        Mo2ArchiveProfile legacyArchives = VortexArchiveProfileScanner.Scan(scanContext, progress, movedFiles, cancellationToken, deploymentIssue);
         RedmodArchiveProfile redmods = RedmodArchiveProfileScanner.Scan(providers, managerEvidenceReliable ? context.DeployedWinners : null, progress, movedFiles, cancellationToken);
         Mo2ArchiveProfile archives = PackedArchiveTopology.Compose(legacyArchives, redmods);
         progress?.Report(new ScanProgress("deployment · resolving active files", 2, 4));
@@ -199,9 +212,9 @@ public static class ProfileScanCoordinator
         Mo2InstancePaths paths = new(context.StagingRoot, context.StagingRoot, string.Empty, string.Empty, context.GameRoot, context.ProfileName);
         ProfileInputSnapshot[] inputs = heartbeatSnapshot is null ? EvidenceSnapshots(archives.OrderEvidence) : [.. EvidenceSnapshots(archives.OrderEvidence), heartbeatSnapshot];
         inputs = [.. inputs, .. movedFiles.Inputs];
-        bool deploymentFresh = context.DeploymentFresh && context.DeploymentInventoryComplete && bridgeLive && missingProviders.Length == 0 && context.UnmappedRelevantFileCount == 0;
+        bool deploymentFresh = managerEvidenceReliable;
         List<SourceAnalysisFailure> failures = [];
-        if (!deploymentFresh || context.UnmappedRelevantFileCount > 0) failures.Add(new SourceAnalysisFailure("Vortex", Path.GetFileName(fullContextPath), "Deployment", !bridgeLive ? "The Vortex bridge is offline or stale. Only deployed game files were scanned; open Vortex and refresh before relying on provider losers or applying an order." : missingProviders.Length > 0 ? "At least one active Vortex staging folder is missing. Only deployed game files were scanned; reinstall or remove the named provider, deploy, and refresh." : !context.DeploymentInventoryComplete ? "Vortex returned an incomplete deployment inventory. Only deployed game files were scanned; refresh the active profile before relying on provider losers or applying an order." : context.TargetRelocatedFileCount > 0 ? $"Vortex uses target relocation for {context.TargetRelocatedFileCount:N0} relevant deployed file{(context.TargetRelocatedFileCount == 1 ? string.Empty : "s")}. Conflict Studio cannot map those deployed paths back to their staging sources, so only deployed game files were scanned. Redeploying will not change this bridge limitation." : context.UnmappedRelevantFileCount > 0 ? $"Vortex reported {context.UnmappedRelevantFileCount:N0} relevant deployed file{(context.UnmappedRelevantFileCount == 1 ? string.Empty : "s")} without an active provider mapping. Only deployed game files were scanned; deploy the profile again before relying on provider losers or applying an order." : "Vortex has pending deployment changes. Deploy the active profile before relying on winners or applying an order."));
+        if (deploymentIssue is not null) failures.Add(new SourceAnalysisFailure("Vortex", Path.GetFileName(fullContextPath), "Deployment", deploymentIssue));
         failures.AddRange(missingProviders.Select(value => new SourceAnalysisFailure(value.Name, value.RootPath, "Vortex path", "The active Vortex provider staging folder does not exist.")));
         VortexContextBinding binding = new(fullContextPath, context.ContextId, context.ProfileId);
         VortexBridgeScanMetrics bridgeMetrics = new(context.BridgeRefreshMilliseconds, context.DeploymentFileCount, context.RelevantDeploymentFileCount, context.DeployedWinners.Count, context.UnmappedRelevantFileCount, context.TargetRelocatedFileCount, context.DeploymentInventoryComplete);
@@ -405,6 +418,8 @@ public static class ProfileScanCoordinator
             $"packed-{PackedAnalysisSchema}/code-{CodeAnalysisSchema}")
         {
             SourceProviders = prepared.DeploymentProviders,
+            DiscoveredFiles = prepared.FileManifest.Files,
+            VortexContextId = prepared.VortexBinding?.ContextId,
             CodeEvidence = codeResult.CodeEvidence ?? [],
             TweakReferences = codeResult.TweakReferences ?? TweakReferenceIndex.Empty
         };
@@ -527,7 +542,15 @@ public static class ProfileInstallationIdentity
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(manager);
         ArgumentException.ThrowIfNullOrWhiteSpace(identity);
-        string value = manager.ToUpperInvariant() + "|" + identity.ToUpperInvariant();
+        string value;
+        if (string.Equals(manager, "Vortex", StringComparison.OrdinalIgnoreCase))
+        {
+            int separator = identity.IndexOf('|');
+            if (separator <= 0 || separator == identity.Length - 1) throw new ArgumentException("A Vortex game folder and profile ID are required.", nameof(identity));
+            string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(identity[..separator])).ToUpperInvariant();
+            value = "VORTEX/2|" + root + identity[separator..];
+        }
+        else value = manager.ToUpperInvariant() + "|" + identity.ToUpperInvariant();
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     }
 }

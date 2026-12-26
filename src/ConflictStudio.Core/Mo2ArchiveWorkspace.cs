@@ -78,8 +78,11 @@ public sealed class Mo2ArchiveWorkspace
         string? blocked = snapshot.WriteBlockedReason;
         if (unknown == UnknownArchiveOrderImpact.BlockedCrossing) blocked = "This move passes an unreadable archive. Repair that archive and scan again before saving.";
         else if (unknown == UnknownArchiveOrderImpact.RequiresAcknowledgement && !unknownImpactAcknowledged) blocked = "Acknowledge that some archive effects cannot be previewed before saving.";
-        bool winnerChangesKnown = snapshot.Legacy.OrderEvidence?.UnlistedArchives.Length is not > 0 && snapshot.Combined.OrderEvidence?.Kind != ArchiveOrderEvidenceKind.Unresolved;
-        ArchiveWinnerDelta[] deltas = winnerChangesKnown ? ArchiveOrderImpactAnalyzer.Analyze(snapshot.Packed.Resources, snapshot.Combined.EffectiveOrder, combined) : [];
+        bool ordered = snapshot.Combined.OrderEvidence?.Kind != ArchiveOrderEvidenceKind.Unresolved;
+        ArchiveWinnerDelta[] deltas = ordered || snapshot.Combined.OrderEvidence?.IsRepairableLegacyOrder == true
+            ? ArchiveOrderImpactAnalyzer.Analyze(snapshot.Packed.Resources, snapshot.Combined.EffectiveOrder, combined, snapshot.Legacy.OrderEvidence?.UnlistedArchives, snapshot.Packed.Failures.Select(failure => failure.ArchiveName).ToArray(), priorLane: ordered ? ArchiveOrderProblemLane.None : ArchiveOrderProblemLane.Legacy)
+            : [];
+        bool winnerChangesKnown = ordered && snapshot.Packed.Failures.Length == 0 && deltas.All(delta => delta.BeforeWinner != "Unresolved");
         _preview = preview;
         _previewAcknowledged = unknownImpactAcknowledged;
         return new Mo2ArchivePreview(preview.ChangedArchives, deltas.Take(1000).ToArray(), deltas.Length, winnerChangesKnown, deltas.Length > 1000, blocked is null, blocked, unknown);
@@ -144,7 +147,15 @@ public sealed class Mo2ArchiveWorkspace
             _writer.RestorePrevious(previous, snapshot.Target.ModlistPath, () =>
             {
                 RequireContext(snapshot, true, cancellationToken);
-                RefreshAndRequireArchives(snapshot, cancellationToken);
+                var current = RefreshAndRequireArchives(snapshot, cancellationToken);
+                try
+                {
+                    previous.RequireUndoInputs(current.Archives.Select(archive => new ArchiveFingerprint(archive.ArchiveName, archive.Size, archive.Sha256)).ToArray(), current.OrderEvidence);
+                }
+                catch (ArchiveOrderException exception)
+                {
+                    throw new ProfileInputChangedException(exception.Message);
+                }
                 RequireContext(snapshot, true, cancellationToken);
                 RequireBackup(previous, _lastPreviousSha256);
             });
@@ -225,7 +236,8 @@ public sealed class Mo2ArchiveWorkspace
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (!cacheHit) cache.Write("mo2-archives", key, packed);
-        string? blocked = target.WriteBlockedReason;
+        string? blocked = observation.WriteBlockedReason ?? target.WriteBlockedReason;
+        if (legacy.Archives.Length == 0) blocked ??= "Enable a regular archive before saving an order.";
         if (active.Any(value => !Directory.Exists(Path.Combine(paths.ModsRoot, value.Name)))) blocked = "An active mod directory is missing. Restore it or disable that mod, then scan again.";
         if (legacy.OrderEvidence?.IncompleteArchiveLane != ArchiveOrderProblemLane.None) blocked = "The active archive inventory is incomplete. Resolve the scan errors before saving.";
         if (legacy.OrderEvidence?.Kind == ArchiveOrderEvidenceKind.Unresolved && legacy.OrderEvidence.IsRepairableLegacyOrder != true) blocked = legacy.OrderEvidence.Message;
@@ -254,6 +266,7 @@ public sealed class Mo2ArchiveWorkspace
     private static Mo2ArchiveProfile RefreshAndRequireArchives(Snapshot snapshot, CancellationToken cancellationToken)
     {
         Mo2ArchiveProfile legacy = Mo2ArchiveProfileScanner.ScanInstance(snapshot.Root, snapshot.ProfilePath, snapshot.ActiveProviders, null, true, cancellationToken);
+        if (!LegacyArchiveOrder.SameSource(snapshot.Legacy.OrderEvidence, legacy.OrderEvidence)) throw new ProfileInputChangedException("The MO2 archive order source changed. Scan again before saving or undoing.");
         RedmodArchiveProfile redmods = RedmodArchiveProfileScanner.Scan(Mo2ProviderTopology.Discover(snapshot.Root, snapshot.ActiveProviders), cancellationToken);
         Mo2ArchiveProfile combined = PackedArchiveTopology.Compose(legacy, redmods);
         RequireSameArchiveSet(snapshot.Combined, combined);
@@ -284,7 +297,8 @@ public sealed class Mo2ArchiveWorkspace
             || !string.Equals(expected.OverwriteRoot, current.OverwriteRoot, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(expected.GameRoot, current.GameRoot, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(expected.SelectedProfile, current.SelectedProfile, StringComparison.OrdinalIgnoreCase)
-            || expected.EnforcesArchiveOrder != current.EnforcesArchiveOrder)
+            || expected.EnforcesArchiveOrder != current.EnforcesArchiveOrder
+            || expected.EnforcesArchiveOrder && expected.ReversesArchiveOrder != current.ReversesArchiveOrder)
             throw new ProfileInputChangedException("The MO2 instance paths, selected profile, or archive-order generator changed. Scan again before saving or undoing.");
     }
 
@@ -323,7 +337,7 @@ public sealed class Mo2ArchiveWorkspace
         EnsureProjection(snapshot, snapshot.Combined.EffectiveOrder);
         Mo2ArchiveRow[] rows = _projectionSummaries.Select(value => new Mo2ArchiveRow(value.ArchiveName, value.Provider, value.PhysicalPath ?? string.Empty, value.OrderPosition ?? 0, editable.Contains(value.ArchiveName), value.Winning.Length, value.Losing.Length, value.Redundant.Length, value.Unresolved.Length, value.Unique.Length)).ToArray();
         Mo2ArchivePaletteEntry[] palette = Enum.GetValues<ArchiveRelationshipKind>().Where(value => value != ArchiveRelationshipKind.None).Select(value => new Mo2ArchivePaletteEntry(value.ToString(), ArchiveRelationshipPalette.Border(value), ArchiveRelationshipPalette.Background(value))).ToArray();
-        bool needsOrderWrite = snapshot.Observation.OrderFileSha256 is null || snapshot.Legacy.OrderEvidence?.UnlistedArchives.Length > 0 || snapshot.Legacy.OrderEvidence?.IsRepairableLegacyOrder == true;
+        bool needsOrderWrite = snapshot.Legacy.Archives.Length > 0 && (snapshot.Observation.OrderFileSha256 is null || snapshot.Legacy.OrderEvidence?.UnlistedArchives.Length > 0 || snapshot.Legacy.OrderEvidence?.IsRepairableLegacyOrder == true);
         return new Mo2ArchiveWorkspaceState(snapshot.Token, snapshot.ProfilePath, snapshot.Legacy.ProfileName, snapshot.Legacy.OrderEvidence?.SourcePath, snapshot.Target.ModlistPath, snapshot.WriteBlockedReason, snapshot.Combined.EffectiveOrder, snapshot.Legacy.EffectiveOrder, rows, _lastApply is not null, snapshot.Packed.Failures, snapshot.Packed.Warnings, snapshot.Combined.OrderEvidence?.Message ?? string.Empty, palette, needsOrderWrite, snapshot.ArchiveDirectories);
     }
 

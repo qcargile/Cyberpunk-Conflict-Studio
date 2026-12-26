@@ -15,6 +15,70 @@ public sealed class MainWindowArchiveInteractionTests
     private static readonly string[] SelectedPair = ["A.archive", "B.archive"];
 
     [TestMethod]
+    public void ArchiveActionsRemainReachableWithExpandedWinnersAtMinimumSize()
+    {
+        RunArchiveSelectionScenario((window, rail, order) =>
+        {
+            window.Width = window.MinWidth;
+            window.Height = window.MinHeight;
+            var view = (ArchiveOrderWorkspaceViewModel)window.DataContext;
+            string root = Directory.CreateTempSubdirectory().FullName;
+            try
+            {
+                var archives = order.Select(name => new Mo2Archive(name, name, Path.Combine(root, name), 1, new string('a', 64))).ToArray();
+                Mo2ArchiveProfile profile = new("Profile", Path.Combine(root, "modlist.txt"), archives, order);
+                string id = ProfileInstallationIdentity.Create("Manual", root);
+                view.LoadProfile(profile, new Mo2ArchiveWriteTarget(profile.ProfileModlistPath, "Game directory", ModManagerKind.Manual), root, () => profile, id);
+                ResourceProvider[] resources = [new(order[0], 1, "shared.mesh", "a"), new(order[1], 1, "shared.mesh", "b")];
+                view.SetResourceProviders(id, "Profile", resources);
+                FieldInfo active = typeof(MainWindow).GetField("_receipt", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var receipt = (ProfileScanReceipt)active.GetValue(window)!;
+                active.SetValue(window, receipt with { ResourceConflicts = ResourceConflictAnalyzer.Analyze(resources, order) });
+                rail.SelectedIndex = 1;
+                ((Expander)window.FindName("MoveArchiveExpander")).IsExpanded = true;
+                ((TextBox)window.FindName("ArchiveDestination")).Text = "NovaSc";
+                var move = (Button)window.FindName("MoveBeforeButton");
+                move.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.AreEqual(order[1], view.ProposedOrder[0]);
+                Assert.IsTrue(view.CanApply, view.PreviewStatus);
+                ((Button)window.FindName("WinnerChangesButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                window.UpdateLayout();
+                var grid = (DataGrid)window.FindName("WinnerChangesGrid");
+                Assert.AreEqual(order[1], ((ArchiveWinnerDelta)grid.Items[0]).AfterWinner);
+                var content = (FrameworkElement)window.Content;
+                string[] names = ["ApplyArchiveOrderButton", "ResetArchiveOrderButton", "MoveBeforeButton", "WinnerChangesGrid"];
+                foreach (string name in names)
+                {
+                    var control = (FrameworkElement)window.FindName(name);
+                    Rect bounds = control.TransformToAncestor(content).TransformBounds(new Rect(control.RenderSize));
+                    Assert.IsTrue(control.IsVisible && bounds.Height >= 24 && bounds.Top >= 0 && bounds.Bottom <= content.ActualHeight && bounds.Right <= content.ActualWidth, $"{name} {bounds}");
+                }
+                grid.SelectedIndex = 0;
+                SetupWindow.ClickVisible(window, "InspectWinnerButton");
+                Assert.AreEqual("shared.mesh", SetupWindow.Get<TextBlock>(window, "InspectorTitle").Text);
+                StringAssert.Contains(SetupWindow.Get<TextBlock>(window, "ResourceIdentity").Text, "Resource 1 ");
+                SetupWindow.ClickVisible(window, "InspectorBack");
+                Assert.IsTrue(grid.IsVisible);
+                Assert.IsTrue(view.HasPendingOrder);
+                ((Button)window.FindName("ResetArchiveOrderButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                CollectionAssert.AreEqual(order, view.ProposedOrder.ToArray());
+                Assert.IsFalse(view.HasPendingOrder);
+                rail.SelectedIndex = 0;
+                ((TextBox)window.FindName("ArchiveDestination")).Text = order[1];
+                ((Button)window.FindName("MoveAfterButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.AreEqual(order[0], view.ProposedOrder[1]);
+                ((Button)window.FindName("ResetArchiveOrderButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.IsFalse(File.Exists(profile.ProfileModlistPath));
+            }
+            finally
+            {
+                view.ClearProfileState();
+                Directory.Delete(root, true);
+            }
+        });
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void LoadOrderSelectionSurvivesMissingOrVisibleConflictResults(bool showUnique)
@@ -74,6 +138,7 @@ public sealed class MainWindowArchiveInteractionTests
                 window.Width = window.MinWidth;
                 window.Height = window.MinHeight;
                 window.Show();
+                ((TabItem)window.FindName("ArchiveTab")).IsSelected = true;
                 string[] order = ["ZExisting.archive", "AExisting.archive", "PeachuNew.archive"];
                 string details = "PeachuNew.archive is unlisted. Old.archive is inactive. " + new string('x', 4000);
                 ArchiveOrderEvidence evidence = new(ArchiveOrderEvidenceKind.ManagedModlist, "Profile", "archive-order.txt", details)
@@ -83,12 +148,14 @@ public sealed class MainWindowArchiveInteractionTests
                 ProfileScanReceipt receipt = new(2, "Profile", DateTimeOffset.UtcNow, [], order, [], [], [], [], [], [], [], [], [], [], ArchiveOrderEvidence: evidence);
                 typeof(MainWindow).GetMethod("SetScanLocked", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [false]);
                 typeof(MainWindow).GetField("_receipt", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, receipt);
+                typeof(MainWindow).GetMethod("UpdateShell", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, []);
                 ArchiveOrderWorkspaceViewModel workspace = (ArchiveOrderWorkspaceViewModel)window.DataContext;
                 workspace.SetProposedOrder(order);
                 typeof(MainWindow).GetMethod("RefreshArchiveRail", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, []);
                 typeof(MainWindow).GetMethod("PresentArchiveOrderEvidence", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [evidence]);
                 Button find = (Button)window.FindName("FindUnlistedArchivesButton");
-                Assert.IsTrue(find.IsEnabled && find.IsVisible);
+                window.UpdateLayout();
+                Assert.IsTrue(find.IsEnabled && find.IsVisible, $"Find archives enabled={find.IsEnabled} visible={find.IsVisible} selected={((TabControl)window.FindName("MainTabControl")).SelectedIndex}");
                 Assert.IsFalse(((Expander)window.FindName("ArchiveOrderDetailsExpander")).IsExpanded);
                 Assert.IsFalse(((TextBlock)window.FindName("ArchiveOrderEvidenceTextBlock")).Text.Contains("PeachuNew.archive", StringComparison.Ordinal));
                 Assert.AreEqual(evidence.Message, ((TextBlock)window.FindName("ArchiveOrderDetailsTextBlock")).Text);
@@ -160,7 +227,7 @@ public sealed class MainWindowArchiveInteractionTests
                 window.Width = window.MinWidth;
                 window.Height = window.MinHeight;
                 window.Show();
-                ((TabControl)window.FindName("MainTabControl")).SelectedIndex = 1;
+                ((TabItem)window.FindName("InvestigateTab")).IsSelected = true;
                 window.UpdateLayout();
                 FrameworkElement root = (FrameworkElement)window.Content;
                 string[] names = ["ManagerModeComboBox", "Mo2RootTextBox", "ProfileComboBox", "ScanProfileButton", "QueueSearchTextBox", "QueueViewComboBox", "QueueSurfaceComboBox", "QueueProviderComboBox", "QueueOtherProviderComboBox"];
@@ -168,10 +235,10 @@ public sealed class MainWindowArchiveInteractionTests
                 {
                     FrameworkElement control = (FrameworkElement)window.FindName(name);
                     Rect bounds = control.TransformToAncestor(root).TransformBounds(new Rect(control.RenderSize));
-                    Assert.IsTrue(control.IsVisible && bounds.Width >= 90 && bounds.Height >= 30, name);
+                    Assert.IsTrue(control.IsVisible && bounds.Width >= 90 && bounds.Height >= 30, $"{name} {bounds} {control.IsVisible}");
                     Assert.IsTrue(bounds.Left >= 0 && bounds.Right <= root.ActualWidth && bounds.Top >= 0 && bounds.Bottom <= root.ActualHeight, name);
                 }
-                ((TabControl)window.FindName("MainTabControl")).SelectedIndex = 3;
+                ((TabItem)window.FindName("HistoryTab")).IsSelected = true;
                 ProfileScanReceipt previous = new(2, "Profile", DateTimeOffset.UtcNow.AddMinutes(-1), [], [], [], [], [], [], [], [], [], [], [], [], InstallationId: "layout");
                 ProfileScanReceipt current = previous with { ScannedAtUtc = DateTimeOffset.UtcNow };
                 ScanHistoryComparison comparison = ScanHistoryComparison.Create(previous, current);
@@ -190,7 +257,7 @@ public sealed class MainWindowArchiveInteractionTests
                         FrameworkElement control = (FrameworkElement)window.FindName(name);
                         Rect bounds = control.TransformToAncestor(root).TransformBounds(new Rect(control.RenderSize));
                         Assert.IsTrue(control.IsVisible && bounds.Height >= 30, name);
-                        Assert.IsTrue(bounds.Left >= 0 && bounds.Right <= root.ActualWidth && bounds.Top >= 0 && bounds.Bottom <= root.ActualHeight, name);
+                        Assert.IsTrue(bounds.Left >= 0 && bounds.Right <= root.ActualWidth && bounds.Top >= 0 && bounds.Bottom <= root.ActualHeight, $"{name} {bounds} inside {root.RenderSize}, help expanded={expanded}");
                     }
                 }
             }
@@ -371,6 +438,97 @@ public sealed class MainWindowArchiveInteractionTests
         if (failure is not null) throw failure;
     }
 
+    [TestMethod]
+    public void FindTraversesProviderMatchesInFullOrderAndClearsAnUnrelatedSelection()
+    {
+        RunArchiveSelectionScenario((window, rail, order) =>
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var receipt = (ProfileScanReceipt)typeof(MainWindow).GetField("_receipt", flags)!.GetValue(window)!;
+            var view = (ArchiveOrderWorkspaceViewModel)window.DataContext;
+            var inventory = Enumerable.Range(1, 500).Select(index => new Mo2Archive(index is 271 or 475 ? "City Lights" : $"Mod {index}", $"pack-{index}.archive", $"file-{index}", 1, new string('a', 64))).ToArray();
+            string[] names = inventory.Select(item => item.ArchiveName).ToArray();
+            string root = Directory.CreateTempSubdirectory().FullName;
+            try
+            {
+                var profile = new Mo2ArchiveProfile("Profile", Path.Combine(root, "modlist.txt"), inventory, names);
+                string id = ProfileInstallationIdentity.Create("Manual", root);
+                view.LoadProfile(profile, new Mo2ArchiveWriteTarget(profile.ProfileModlistPath, "Game directory", ModManagerKind.Manual), root, () => profile, id);
+                view.SetResourceProviders(id, "Profile", []);
+                typeof(MainWindow).GetField("_receipt", flags)!.SetValue(window, receipt with { ArchiveInventory = inventory, ArchiveOrder = [.. names, "REDmod/Fixed/Package.archive"] });
+                typeof(MainWindow).GetMethod("RefreshArchiveRail", flags)!.Invoke(window, []);
+                window.UpdateLayout();
+                var find = (TextBox)window.FindName("ArchiveSearchTextBox");
+                var count = (TextBlock)window.FindName("ArchiveMatchCount");
+                var mod = (TextBox)window.FindName("ArchiveModFilterTextBox");
+                var file = (TextBox)window.FindName("ArchiveFileFilterTextBox");
+                var top = (Button)window.FindName("MoveTopButton");
+                var destination = (TextBox)window.FindName("ArchiveDestination");
+                var before = (Button)window.FindName("MoveBeforeButton");
+                void Click(string name)
+                {
+                    var button = (Button)window.FindName(name);
+                    window.UpdateLayout();
+                    Assert.IsTrue(button.IsVisible && button.IsEnabled, name);
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                Assert.IsTrue(find.IsVisible && find.IsEnabled);
+                window.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                var scroll = (System.Windows.Controls.Primitives.ScrollBar)window.FindName("LoadOrderScrollBar");
+                Assert.IsTrue(scroll.IsEnabled && scroll.Maximum > 0);
+                mod.Text = "Other";
+                file.Text = "shared";
+                typeof(MainWindow).GetMethod("ApplyArchiveTreeFilter", flags)!.Invoke(window, []);
+                find.Text = "city lights";
+                window.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Assert.IsGreaterThan(0.0, scroll.Value);
+                Assert.AreEqual("1/2", count.Text);
+                Assert.AreEqual(271, ((ArchiveRailItem)rail.SelectedItem).Position);
+                Click("PreviousArchiveMatch");
+                Assert.AreEqual("2/2", count.Text);
+                Assert.AreEqual(475, ((ArchiveRailItem)rail.SelectedItem).Position);
+                Click("NextArchiveMatch");
+                Assert.AreEqual(270, rail.SelectedIndex);
+                rail.SelectedItems.Add(rail.Items[474]);
+                Assert.AreEqual(2, rail.SelectedItems.Count);
+                find.Text = "pack-271.archive";
+                Assert.AreEqual(1, rail.SelectedItems.Count);
+                Assert.AreEqual(270, rail.SelectedIndex);
+                Assert.AreEqual("Other", mod.Text);
+                Assert.AreEqual("shared", file.Text);
+                find.Text = "typo";
+                Assert.AreEqual("No match", count.Text);
+                Assert.IsNull(rail.SelectedItem);
+                Assert.IsFalse(top.IsEnabled);
+                find.Text = "Fixed";
+                Assert.IsTrue(((ArchiveRailItem)rail.SelectedItem).IsRedmod);
+                Assert.IsFalse(top.IsEnabled);
+                find.Text = "pack-475.archive";
+                destination.Text = "pack-47";
+                Assert.IsFalse(before.IsEnabled);
+                destination.Text = "pack-475.archive";
+                Assert.IsFalse(before.IsEnabled);
+                destination.Text = "pack-1.archive";
+                Assert.IsTrue(before.IsEnabled);
+                Click("MoveTopButton");
+                Assert.AreEqual(1, ((ArchiveRailItem)rail.SelectedItem).Position);
+                Assert.AreEqual("pack-475.archive", view.ProposedOrder[0]);
+                Assert.IsTrue(view.HasPendingOrder);
+                Click("ClearArchiveFind");
+                Assert.AreEqual("", find.Text);
+                Assert.AreEqual(501, rail.Items.Count);
+                Assert.IsFalse(File.Exists(profile.ProfileModlistPath));
+                Click("ResetArchiveOrderButton");
+                CollectionAssert.AreEqual(names, view.ProposedOrder.ToArray());
+            }
+            finally
+            {
+                view.ClearProfileState();
+                Directory.Delete(root, true);
+            }
+        });
+    }
+
     private static void RunArchiveSelectionScenario(Action<MainWindow, ListBox, string[]> scenario)
     {
         Run(() =>
@@ -380,6 +538,7 @@ public sealed class MainWindowArchiveInteractionTests
             try
             {
                 window.Show();
+                ((TabItem)window.FindName("ArchiveTab")).IsSelected = true;
                 string[] order = ["NovaScanner.archive", "Other.archive", "NewUnique.archive"];
                 ResourceProvider[] resources = [new(order[0], 1, "shared.mesh", new string('a', 40)), new(order[1], 1, "shared.mesh", new string('b', 40)), new(order[2], 2, "unique.mesh", new string('c', 40))];
                 Mo2Archive[] archives = order.Select(name => new Mo2Archive(name, name, name, 1, new string('a', 64))).ToArray();
@@ -387,6 +546,7 @@ public sealed class MainWindowArchiveInteractionTests
                 ProfileScanReceipt receipt = new(2, "Profile", DateTimeOffset.UtcNow, [], order, [], [], [], [], [], [], [], [], [], [], ArchiveSummaries: summaries);
                 typeof(MainWindow).GetMethod("SetScanLocked", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, [false]);
                 typeof(MainWindow).GetField("_receipt", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, receipt);
+                typeof(MainWindow).GetMethod("UpdateShell", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, []);
                 ((ArchiveOrderWorkspaceViewModel)window.DataContext).SetProposedOrder(order);
                 typeof(MainWindow).GetMethod("RefreshArchiveRail", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, []);
                 ArchiveConflictTreeViewModel tree = (ArchiveConflictTreeViewModel)typeof(MainWindow).GetField("_archiveTree", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
@@ -399,6 +559,81 @@ public sealed class MainWindowArchiveInteractionTests
             {
                 window.Close();
                 if (Directory.Exists(applicationData)) Directory.Delete(applicationData, true);
+            }
+        });
+    }
+
+    [TestMethod]
+    public void OrderRecoveryUsesTheScannedProblemInTheArchiveViewAndQueue()
+    {
+        Run(() =>
+        {
+            string root = Directory.CreateTempSubdirectory().FullName;
+            MainWindow window = new(Path.Combine(root, "state"));
+            try
+            {
+                window.Show();
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(MainWindow).GetMethod("SetScanLocked", flags)!.Invoke(window, [false]);
+                var summary = (TextBlock)window.FindName("ArchiveOrderEvidenceTextBlock");
+                var button = (Button)window.FindName("ArchiveOrderActionButton");
+                void Check(ModManagerKind manager, Mo2ArchiveProfile legacy, RedmodArchiveProfile redmods, params string[] expected)
+                {
+                    var evidence = PackedArchiveTopology.Compose(legacy, redmods).OrderEvidence!;
+                    ProfileScanReceipt receipt = new(2, "Profile", DateTimeOffset.UtcNow, [], [], [], [], [], [], [], [], [], [], [], [], ArchiveOrderEvidence: evidence, ManagerKind: manager, EditableArchiveOrderEvidence: legacy.OrderEvidence);
+                    typeof(MainWindow).GetField("_receipt", flags)!.SetValue(window, receipt);
+                    typeof(MainWindow).GetMethod("UpdateShell", flags)!.Invoke(window, []);
+                    typeof(MainWindow).GetMethod("PresentArchiveOrderEvidence", flags)!.Invoke(window, [evidence]);
+                    string action = ConflictWorkQueueBuilder.Build(receipt, []).Single(item => item.Target == "Archive load order").NextAction;
+                    foreach (string text in expected) StringAssert.Contains(action, text);
+                    if (manager == ModManagerKind.Manual) Assert.IsFalse(action.Contains("MO2", StringComparison.Ordinal));
+                    Assert.AreEqual(action, summary.Text);
+                    Assert.AreEqual(Visibility.Visible, button.Visibility);
+                    summary.Text = "";
+                    button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Assert.AreEqual(action, summary.Text);
+                    Assert.AreEqual(evidence.Message, ((TextBlock)window.FindName("ArchiveOrderDetailsTextBlock")).Text);
+                }
+
+                string game = Directory.CreateDirectory(Path.Combine(root, "mods", "Source")).FullName;
+                string list = Path.Combine(Directory.CreateDirectory(Path.Combine(game, "archive", "pc", "mod")).FullName, "modlist.txt");
+                string profile = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "profiles", "Default")).FullName, "modlist.txt");
+                File.WriteAllText(profile, "+Source\n");
+                var clear = RedmodArchiveProfileScanner.Scan([new DeploymentProvider("Game", game, 1)]);
+                var native = ManualArchiveProfileScanner.Scan(game);
+                string mod = Directory.CreateDirectory(Path.Combine(game, "mods", "Alpha")).FullName;
+                File.WriteAllText(Path.Combine(mod, "info.json"), """{"name":"Alpha","version":"1.0.0"}""");
+                File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(mod, "archives")).FullName, "Alpha.archive"), "Alpha");
+                string cache = Directory.CreateDirectory(Path.Combine(game, "r6", "cache", "modded")).FullName;
+                File.WriteAllText(Path.Combine(cache, "MO_REDmod_load_order.txt"), "Other\n");
+                var stale = RedmodArchiveProfileScanner.Scan([new DeploymentProvider("Game", game, 1)]);
+                Check(ModManagerKind.Manual, native, stale, "REDlauncher");
+                using (File.Open(Path.Combine(cache, "MO_REDmod_load_order.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var locked = RedmodArchiveProfileScanner.Scan([new DeploymentProvider("Game", game, 1)]);
+                    Check(ModManagerKind.Manual, native, locked, "Restore access to MO_REDmod_load_order.txt");
+                }
+                File.WriteAllText(list, "folder\\bad.archive\n");
+                using (File.Open(list, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    var manual = ManualArchiveProfileScanner.Scan(game);
+                    var managed = Mo2ArchiveProfileScanner.Scan(Path.Combine(root, "mods"), profile);
+                    Check(ModManagerKind.Manual, manual, clear, "check file access");
+                    Check(ModManagerKind.Manual, manual, stale, "check file access", "REDlauncher");
+                    Check(ModManagerKind.Mo2, managed, clear, "check file access");
+                    Check(ModManagerKind.Mo2, managed, stale, "check file access", "active MO2 profile");
+                }
+                Check(ModManagerKind.Manual, ManualArchiveProfileScanner.Scan(game), clear, "UTF-8");
+                Check(ModManagerKind.Mo2, Mo2ArchiveProfileScanner.Scan(Path.Combine(root, "mods"), profile), stale, "UTF-8", "active MO2 profile");
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(profile)!, "archive-order.txt"), "");
+                string instance = Directory.CreateDirectory(Path.Combine(root, "ModOrganizer", "Cyberpunk")).FullName;
+                File.WriteAllText(Path.Combine(instance, "ModOrganizer.ini"), $"base_directory={root}\n");
+                Check(ModManagerKind.Mo2, Mo2ArchiveProfileScanner.ScanInstance(instance, profile), clear, "Start MO2 with the intended profile");
+            }
+            finally
+            {
+                window.Close();
+                Directory.Delete(root, true);
             }
         });
     }

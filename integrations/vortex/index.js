@@ -80,9 +80,7 @@ function init(context) {
     const providers = rawProviders.map((provider) => nameCounts.get(provider.name.toLowerCase()) > 1 ? { ...provider, name: `${provider.name} [${provider.id}]` } : provider);
     const deploymentResult = await winnerMap(context.api, state, gameRoot, mods);
     const archiveRoot = path.join(gameRoot, "archive", "pc", "mod");
-    const orderPath = path.join(archiveRoot, "modlist.txt");
-    const archiveOrder = fs.existsSync(orderPath) ? fs.readFileSync(orderPath, "utf8").split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean) : bridge.archiveNames(archiveRoot);
-    const archiveOrderSha256 = fs.existsSync(orderPath) ? bridge.sha(fs.readFileSync(orderPath)) : null;
+    const archiveSnapshot = bridge.readArchiveOrder(archiveRoot);
     const stateFresh = !Boolean(state.persistent.deployment.needToDeploy[gameId]);
     const deploymentFresh = stateFresh && deploymentResult.complete;
     const current = bridge.createContext({
@@ -94,8 +92,7 @@ function init(context) {
       deploymentFresh,
       providers,
       deployedWinners: deploymentResult.winners,
-      archiveOrder,
-      archiveOrderSha256,
+      ...archiveSnapshot,
       deploymentInventoryComplete: deploymentResult.inventoryComplete,
       deploymentFileCount: deploymentResult.deploymentFileCount,
       relevantDeploymentFileCount: deploymentResult.relevantDeploymentFileCount,
@@ -151,19 +148,24 @@ function init(context) {
     lastOrderRequestId = request.requestId;
     let response;
     try {
-      const session = request.schemaVersion === 2 ? bridge.createOrderSession(request, () => readJson(orderRequestPath), () => readJson(orderLeasePath), (value) => writeJson(orderProgressPath, value)) : null;
+      const session = request.schemaVersion === 2 || request.schemaVersion === 3 ? bridge.createOrderSession(request, () => readJson(orderRequestPath), () => readJson(orderLeasePath), (value) => writeJson(orderProgressPath, value)) : null;
       session?.progress(true);
       const current = await refresh("order request");
       session?.progress(true);
       const expectedRevision = stateRevision;
       response = await bridge.applyOrderRequest(request, current, new Date(), { gameRunning: cyberpunkRunning, currentContext: () => readJson(contextPath), stateRevision: () => stateRevision, expectedRevision, authorize: session?.authorize, progress: session?.progress });
-      response = await bridge.completeOrder(response, current, () => refresh("order completion"), (value) => {
+      response = await bridge.completeOrder(response, current, async () => {
+        const updated = await refresh("order completion");
+        if (updated.profileId !== current.profileId || updated.gameRoot !== current.gameRoot || !updated.deploymentFresh || updated.archiveOrderUnavailable || updated.archiveOrderSha256 !== response.writtenSha256)
+          throw new Error("Vortex could not verify the saved archive order against the active deployment.");
+        return updated;
+      }, (value) => {
         session?.authorize();
         writeJson(orderResponsePath, value);
       });
     } catch (error) {
       response = {
-        schemaVersion: request.schemaVersion,
+        schemaVersion: request.schemaVersion === 3 ? 2 : request.schemaVersion,
         requestId: request.requestId,
         applied: false,
         message: error instanceof Error ? error.message : String(error),

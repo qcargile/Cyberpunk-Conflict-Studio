@@ -713,8 +713,8 @@ public sealed class ConflictWorkQueueBuilderTests
 
         ConflictWorkItem item = ConflictWorkQueueBuilder.Build(receipt, []).Single(value => value.Target == "Archive load order");
 
-        Assert.AreEqual("Repair the named legacy archive order entries, deploy the active Vortex profile, then rescan.", item.NextAction);
-        Assert.IsTrue(item.Summary.Contains("one order problem", StringComparison.Ordinal));
+        Assert.AreEqual("A legacy order entry is missing. For REDmods, deploy the active Vortex profile, then re-check conflicts.", item.NextAction);
+        Assert.IsTrue(item.Summary.Contains("two order problems", StringComparison.Ordinal));
     }
 
     [TestMethod]

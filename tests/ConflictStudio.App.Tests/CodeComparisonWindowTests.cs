@@ -14,6 +14,44 @@ public sealed class CodeComparisonWindowTests
 {
     private static readonly string[] WeaponHeader = ["Items.KVD_Techtronika:", "  $base: Items.Preset_Crusher_Default", "  tags:", "    - !append-once IconicWeapon", "  statModifiers:"];
     [TestMethod]
+    public void SuppressingWrappersReachDefaultTriageAndBothComparisonPanes()
+    {
+        Run(async () =>
+        {
+            string root = Directory.CreateTempSubdirectory("wrapper-comparison-").FullName;
+            try
+            {
+                string profile = Directory.CreateDirectory(Path.Combine(root, "profiles", "Standard")).FullName;
+                string list = Path.Combine(profile, "modlist.txt");
+                File.WriteAllText(list, "+A\n+B\n");
+                foreach (string mod in Mo2ProfileReader.ReadActiveProviders(list))
+                {
+                    string scripts = Directory.CreateDirectory(Path.Combine(root, "mods", mod, "r6", "scripts")).FullName;
+                    File.WriteAllText(Path.Combine(scripts, mod + ".reds"), $"@wrapMethod(PlayerPuppet)\npublic func Value() -> Int32 {{ return {(mod == "A" ? 1 : 2)}; }}");
+                }
+                ProfileScanReceipt receipt = ProfileScanCoordinator.Scan(root, new Mo2Profile("Standard", list), DateTimeOffset.UtcNow);
+                ConflictWorkItem[] items = ConflictWorkQueueBuilder.Build(receipt, []);
+                ConflictWorkItem item = CodeCaseWorkspace.Filter(items, "Value", "Triage", "All", "A", "B").Single();
+                StringAssert.Contains(item.ClassificationLabel, "Needs review");
+                Assert.IsEmpty(CodeCaseWorkspace.Filter(items, "Value", "Proven", "All", "A", "B"));
+                CodeComparisonWindow window = new(item, item.Comparisons, CodeSourceReader.ReadAsync);
+                try
+                {
+                    await window.LoadSelectionAsync();
+                    string code = Text(window, "LeftCodeBox") + Text(window, "RightCodeBox");
+                    StringAssert.Contains(code, "return 1;");
+                    StringAssert.Contains(code, "return 2;");
+                }
+                finally { window.Close(); }
+                SupportCapsuleWriter.Write(root, SupportCapsuleBuilder.Build(receipt, []));
+                SupportCapsule exported = SupportCapsuleWriter.Read(Path.Combine(root, "conflict-casefile.json"));
+                Assert.AreEqual(item.Summary, exported.WorkQueue.Single(value => value.Target == item.Target).Summary);
+            }
+            finally { Directory.Delete(root, true); }
+        });
+    }
+
+    [TestMethod]
     public void SameFileOccurrencesShareOneReadAndKeepIndependentLineNumbers()
     {
         Run(async () =>

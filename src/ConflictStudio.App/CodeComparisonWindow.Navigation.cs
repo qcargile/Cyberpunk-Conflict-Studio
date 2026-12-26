@@ -15,9 +15,15 @@ public partial class CodeComparisonWindow
     private SourceInspectionWindow? _sourceInspector;
     private bool _compactSources;
 
+    private void ShowContributors(object sender, RoutedEventArgs e)
+    {
+        if (IsLoaded) Dispatcher.InvokeAsync(ComparisonSummary.ScrollToBottom);
+    }
+
     private void ComparisonLayoutChanged(object sender, SizeChangedEventArgs e)
     {
         bool compact = e.NewSize.Height < 680;
+        ComparisonSummary.MaxHeight = Math.Clamp(e.NewSize.Height * 0.32, 130, 320);
         if (compact && !_compactSources) ContributorsExpander.IsExpanded = false;
         _compactSources = compact;
     }

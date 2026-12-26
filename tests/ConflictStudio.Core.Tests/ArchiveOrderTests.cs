@@ -141,7 +141,13 @@ public sealed class ArchiveOrderTests
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.WriteAllText(target, "Beta.archive\nDisabled.archive\nAlpha.archive\n");
         Mo2ArchiveProfile profile = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
-        ArchiveOrderObservation observation = ManagedArchiveOrderObserver.Observe(profile, new Mo2ArchiveWriteTarget(target, ManagerKind: managerKind));
+        Mo2ArchiveWriteTarget destination = new(target, ManagerKind: managerKind);
+        if (targetRelativePath == "legacy-order/modlist.txt")
+        {
+            Assert.IsNotNull(ManagedArchiveOrderObserver.Observe(profile, destination).WriteBlockedReason);
+            profile = profile with { OrderEvidence = null };
+        }
+        ArchiveOrderObservation observation = ManagedArchiveOrderObserver.Observe(profile, destination);
         ArchiveOrderPreview preview = ArchiveOrderPlanner.CreatePreview(observation, ["Alpha.archive", "Beta.archive"]);
 
         new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses).Apply(preview);
@@ -369,6 +375,176 @@ public sealed class ArchiveOrderTests
     }
 
     private static readonly string[] Alphabetical = ["Alpha.archive", "zeta.archive"];
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ProfileOrderRemovalRevalidatesTheInheritedSourceAndAnyNewHigherPriorityFile(bool higherPriority)
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        Mo2ArchiveWriteTarget target = Mo2ArchiveWriteTargetResolver.ResolveProfile(fixture.Root, fixture.Profile);
+        File.WriteAllText(target.ModlistPath, "Alpha.archive\nBeta.archive\n");
+        var profile = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        var inherited = profile.OrderEvidence!.InheritedOrder!;
+        Assert.AreEqual(fixture.Seed, inherited.Evidence.SourcePath);
+        var observation = ManagedArchiveOrderObserver.Observe(profile, target);
+        var remove = ArchiveOrderPlanner.CreatePreview(observation, inherited.Order) with { RemoveOverride = true };
+        var writer = new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses);
+        Assert.Throws<ProfileInputChangedException>(() => writer.Apply(remove, observation.Archives, () =>
+        {
+            if (higherPriority)
+            {
+                string overwrite = Directory.CreateDirectory(Path.Combine(fixture.Root, "overwrite", "archive", "pc", "mod")).FullName;
+                File.Copy(fixture.Seed, Path.Combine(overwrite, "modlist.txt"));
+            }
+            else File.AppendAllText(fixture.Seed, "New.archive\n");
+            return observation.Archives;
+        }));
+        Assert.AreEqual("Alpha.archive\nBeta.archive\n", File.ReadAllText(target.ModlistPath));
+    }
+
+    [TestMethod]
+    public void UndoOfPinnedInheritedProfileOrderRefusesAChangedSource()
+    {
+        using ArchiveWorkspaceFixture fixture = new();
+        var profile = Mo2ArchiveProfileScanner.ScanInstance(fixture.Root, fixture.Profile);
+        Mo2ArchiveWriteTarget target = Mo2ArchiveWriteTargetResolver.ResolveProfile(fixture.Root, fixture.Profile);
+        var observation = ManagedArchiveOrderObserver.Observe(profile, target);
+        var writer = new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses);
+        var result = writer.Apply(ArchiveOrderPlanner.CreatePreview(observation, profile.EffectiveOrder));
+        byte[] saved = File.ReadAllBytes(target.ModlistPath);
+        File.WriteAllText(fixture.Seed, "Alpha.archive\nBeta.archive\n");
+        Assert.Throws<ProfileInputChangedException>(() => writer.RestorePrevious(result, target.ModlistPath));
+        CollectionAssert.AreEqual(saved, File.ReadAllBytes(target.ModlistPath));
+        Assert.AreEqual("Alpha.archive\nBeta.archive\n", File.ReadAllText(fixture.Seed));
+    }
+
+    [TestMethod]
+    public void ManualDefaultCanBePinnedAndRemovedWithoutLosingTheOriginalBytes()
+    {
+        using ArchiveDirectory game = new();
+        string root = Directory.CreateDirectory(Path.Combine(game.Path, "archive", "pc", "mod")).FullName;
+        string orderPath = Path.Combine(root, "modlist.txt");
+        File.WriteAllText(Path.Combine(root, "A.archive"), "archive");
+        Mo2ArchiveWriteTarget target = new(orderPath, "Game directory", ModManagerKind.Manual);
+        var writer = new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses);
+        var original = ManualArchiveProfileScanner.Scan(game.Path);
+        Assert.AreEqual(ArchiveOrderEvidenceKind.FilenameFallback, original.OrderEvidence!.Kind);
+        Assert.IsFalse(File.Exists(orderPath));
+        var observation = ManagedArchiveOrderObserver.Observe(original, target);
+        var pin = ArchiveOrderPlanner.CreatePreview(observation, observation.EffectiveOrder);
+        var result = writer.Apply(pin);
+        Assert.IsFalse(result.TargetPreviouslyExisted);
+        Assert.AreEqual("A.archive\r\n", File.ReadAllText(orderPath));
+        writer.RestorePrevious(result, orderPath);
+        Assert.IsFalse(File.Exists(orderPath));
+        byte[] raw = "\uFEFF# mention B.archive\na.archive\n"u8.ToArray();
+        File.WriteAllBytes(orderPath, raw);
+        var profile = ManualArchiveProfileScanner.Scan(game.Path);
+        Assert.AreEqual("A.archive", profile.EffectiveOrder.Single());
+        Assert.IsEmpty(profile.OrderEvidence!.IgnoredEntries);
+        var beforeRemoval = ManagedArchiveOrderObserver.Observe(profile, target);
+        var remove = ArchiveOrderPlanner.CreatePreview(beforeRemoval, profile.OrderEvidence.InheritedOrder!.Order) with { RemoveOverride = true };
+        var removed = writer.Apply(remove);
+        Assert.IsTrue(removed.RemovedOverride);
+        Assert.IsFalse(File.Exists(orderPath));
+        CollectionAssert.AreEqual(raw, File.ReadAllBytes(removed.BackupPath!));
+        Assert.AreEqual(ArchiveOrderEvidenceKind.FilenameFallback, ManualArchiveProfileScanner.Scan(game.Path).OrderEvidence!.Kind);
+        writer.RestorePrevious(removed, orderPath);
+        CollectionAssert.AreEqual(raw, File.ReadAllBytes(orderPath));
+    }
+
+    [TestMethod]
+    [DataRow("external")]
+    [DataRow("backup")]
+    [DataRow("during")]
+    public void RestoreRemovedOrderRefusesConcurrentChanges(string phase)
+    {
+        using ArchiveDirectory order = new();
+        order.Write("A.archive", "content");
+        order.Write("modlist.txt", "A.archive\n");
+        string path = Path.Combine(order.Path, "modlist.txt");
+        var observation = ArchiveOrderScanner.Scan("manual", order.Path);
+        var writer = new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses);
+        var result = writer.Apply(ArchiveOrderPlanner.CreatePreview(observation, observation.EffectiveOrder) with { RemoveOverride = true });
+        if (phase == "external") File.WriteAllText(path, "outside edit");
+        if (phase == "backup") File.WriteAllText(result.BackupPath!, "backup changed");
+        Assert.Throws<ArchiveOrderException>(() => writer.RestorePrevious(result, path, () =>
+        {
+            if (phase == "during") File.WriteAllText(path, "outside edit");
+        }));
+        if (phase == "backup") Assert.IsFalse(File.Exists(path));
+        else Assert.AreEqual("outside edit", File.ReadAllText(path));
+    }
+
+    [TestMethod]
+    public void LegacyParsingDistinguishesNativeOrderIncompleteListsAndInvalidInputs()
+    {
+        using ArchiveDirectory game = new();
+        string path = Path.Combine(game.Path, "modlist.txt");
+        string[] names = ["z.archive", "2.archive", "10.archive", "A.archive", "#first.archive"];
+        var native = LegacyArchiveOrder.Resolve(names, "Game directory", path, null);
+        Assert.AreEqual("#first.archive,10.archive,2.archive,A.archive,z.archive", string.Join(',', native.Order));
+        Assert.IsEmpty(native.Evidence.UnlistedArchives);
+        var partial = LegacyArchiveOrder.Resolve(names, "Game directory", path, "\uFEFFz.archive\n#first.archive\na.archive\nmissing.archive\nother.xl\n"u8.ToArray());
+        Assert.AreEqual("z.archive,#first.archive,A.archive,10.archive,2.archive", string.Join(',', partial.Order));
+        Assert.AreEqual("10.archive,2.archive", string.Join(',', partial.Evidence.UnlistedArchives));
+        Assert.AreEqual("missing.archive", partial.Evidence.IgnoredEntries.Single());
+        var duplicate = LegacyArchiveOrder.Resolve(names, "Game directory", path, "A.archive\na.archive\n"u8.ToArray());
+        Assert.AreEqual(ArchiveOrderEvidenceKind.Unresolved, duplicate.Evidence.Kind);
+        Assert.IsTrue(duplicate.Evidence.IsRepairableLegacyOrder);
+        foreach (byte[] content in new byte[][] { [], "absent.archive\n"u8.ToArray() })
+        {
+            var empty = LegacyArchiveOrder.Resolve(names, "Game directory", path, content);
+            CollectionAssert.AreEqual(native.Order, empty.Order);
+            Assert.AreEqual(path, empty.Evidence.SourcePath);
+            Assert.AreEqual(0, empty.Evidence.AbsentSources.Length);
+        }
+        foreach (byte[] content in new byte[][] { [0xFF], [0], "../A.archive"u8.ToArray() })
+        {
+            var invalid = LegacyArchiveOrder.Resolve(names, "Game directory", path, content);
+            Assert.AreEqual(ArchiveOrderEvidenceKind.Unresolved, invalid.Evidence.Kind);
+            Assert.IsFalse(invalid.Evidence.IsRepairableLegacyOrder);
+        }
+    }
+
+    [TestMethod]
+    public void UnreadableOrderDoesNotPreventViewingManualArchivesOrPermitWriting()
+    {
+        using ArchiveDirectory game = new();
+        string root = Directory.CreateDirectory(Path.Combine(game.Path, "archive", "pc", "mod")).FullName;
+        string orderPath = Path.Combine(root, "modlist.txt");
+        File.WriteAllText(Path.Combine(root, "A.archive"), "archive");
+        File.WriteAllText(orderPath, "A.archive\n");
+        using FileStream locked = File.Open(orderPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var profile = ManualArchiveProfileScanner.Scan(game.Path);
+        Assert.AreEqual(ArchiveOrderEvidenceKind.Unresolved, profile.OrderEvidence!.Kind);
+        var observation = ManagedArchiveOrderObserver.Observe(profile, new Mo2ArchiveWriteTarget(orderPath, "Game directory", ModManagerKind.Manual));
+        Assert.AreEqual("A.archive", observation.EffectiveOrder.Single());
+        Assert.IsNotNull(observation.WriteBlockedReason);
+        locked.Dispose();
+        Assert.Throws<ArchiveOrderException>(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses)
+            .Apply(ArchiveOrderPlanner.CreatePreview(observation, observation.EffectiveOrder)));
+        Assert.AreEqual("A.archive\n", File.ReadAllText(orderPath));
+    }
+
+    [TestMethod]
+    public void ObservationDoesNotReplaceTheScannedOrderWithACurrentDestination()
+    {
+        using ArchiveDirectory game = new();
+        string root = Directory.CreateDirectory(Path.Combine(game.Path, "archive", "pc", "mod")).FullName;
+        string orderPath = Path.Combine(root, "modlist.txt");
+        foreach (string name in Alphabetical) File.WriteAllText(Path.Combine(root, name), name);
+        File.WriteAllLines(orderPath, Explicit);
+        var profile = ManualArchiveProfileScanner.Scan(game.Path);
+        File.WriteAllLines(orderPath, Alphabetical);
+        var observation = ManagedArchiveOrderObserver.Observe(profile, new Mo2ArchiveWriteTarget(orderPath, "Game directory", ModManagerKind.Manual));
+        CollectionAssert.AreEqual(Explicit, observation.EffectiveOrder);
+        Assert.IsNotNull(observation.WriteBlockedReason);
+        Assert.Throws<ArchiveOrderException>(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, NoProcesses)
+            .Apply(ArchiveOrderPlanner.CreatePreview(observation, Explicit)));
+        CollectionAssert.AreEqual(Alphabetical, File.ReadAllLines(orderPath));
+    }
     private static readonly string[] Explicit = ["zeta.archive", "Alpha.archive"];
 
     private static IReadOnlyList<string> NoProcesses() => [];

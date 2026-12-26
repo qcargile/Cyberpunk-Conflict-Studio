@@ -7,12 +7,239 @@ namespace ConflictStudio.App.Tests;
 [TestClass]
 public sealed class ArchiveOrderWorkspaceViewModelTests
 {
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Mo2OverridesNeverRewriteTheSupplyingMod(bool mapping)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string profile = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "profiles", "Test")).FullName, "modlist.txt");
+            File.WriteAllText(profile, "+High\n+Low\n");
+            string plugin = Path.Combine(root, "plugins", "chrome_blood_archives", "__init__.py");
+            if (mapping)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(plugin)!);
+                File.WriteAllText(plugin, "");
+            }
+            File.WriteAllText(Path.Combine(root, "ModOrganizer.ini"), "selected_profile=Test\n");
+            string high = Directory.CreateDirectory(Path.Combine(root, "mods", "High", "archive", "pc", "mod")).FullName;
+            string low = Directory.CreateDirectory(Path.Combine(root, "mods", "Low", "archive", "pc", "mod")).FullName;
+            File.WriteAllText(Path.Combine(high, "A.archive"), "A");
+            File.WriteAllText(Path.Combine(low, "B.archive"), "B");
+            string inherited = Path.Combine(high, "modlist.txt");
+            const string supplied = "B.archive\nA.archive\n";
+            File.WriteAllText(inherited, supplied);
+            File.WriteAllText(Path.Combine(low, "modlist.txt"), "A.archive\nB.archive\n");
+            Mo2ArchiveProfile Refresh() => Mo2ArchiveProfileScanner.ScanInstance(root, profile);
+            var scanned = Refresh();
+            var target = Mo2ArchiveWriteTargetResolver.Resolve(root, scanned.OrderEvidence);
+            string destination = mapping ? Path.Combine(Path.GetDirectoryName(profile)!, "archive-order.txt") : Path.Combine(root, "overwrite", "archive", "pc", "mod", "modlist.txt");
+            Assert.AreEqual(destination, target.ModlistPath);
+            Assert.AreEqual(inherited, scanned.OrderEvidence!.SourcePath);
+            Assert.IsFalse(File.Exists(destination));
+            var view = new ArchiveOrderWorkspaceViewModel(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, () => []));
+            void Bind()
+            {
+                var current = Refresh();
+                view.LoadProfile(current, Mo2ArchiveWriteTargetResolver.Resolve(root, current.OrderEvidence), root, Refresh, preserveUndo: true);
+                view.SetResourceProviders(ProfileInstallationIdentity.Create(root), current.ProfileName, []);
+            }
+            Bind();
+            Assert.AreEqual("B.archive", view.ProposedOrder[0]);
+            view.PreviewPersistence(false);
+            Assert.IsTrue(view.CanApply, view.PreviewStatus);
+            view.ApplyOrder();
+            Assert.AreEqual(destination, Refresh().OrderEvidence!.SourcePath);
+            Assert.AreEqual(supplied, File.ReadAllText(inherited));
+            string pinned = File.ReadAllText(destination);
+            File.WriteAllText(profile, "+Low\n+High\n");
+            Bind();
+            StringAssert.Contains(Assert.Throws<ArchiveOrderException>(view.UndoLastApply).Message, "inherited order changed");
+            Assert.AreEqual(pinned, File.ReadAllText(destination));
+            File.WriteAllText(profile, "+High\n+Low\n");
+            File.WriteAllText(Path.Combine(low, "B.archive"), "X");
+            Bind();
+            StringAssert.Contains(Assert.Throws<ArchiveOrderException>(view.UndoLastApply).Message, "active archives changed");
+            Assert.AreEqual(pinned, File.ReadAllText(destination));
+            File.WriteAllText(Path.Combine(low, "B.archive"), "B");
+            Bind();
+            view.SetMo2PriorityOrder();
+            view.PreviewOrder();
+            view.ApplyOrder();
+            Assert.AreEqual("A.archive", Refresh().EffectiveOrder[0]);
+            Bind();
+            view.PreviewPersistence(true);
+            Assert.AreEqual("B.archive", view.ProposedOrder[0]);
+            view.ApplyOrder();
+            Assert.IsFalse(File.Exists(destination));
+            Assert.AreEqual(inherited, Refresh().OrderEvidence!.SourcePath);
+            Bind();
+            view.UndoLastApply();
+            Assert.AreEqual("A.archive", Refresh().EffectiveOrder[0]);
+            Assert.AreEqual(supplied, File.ReadAllText(inherited));
+            Assert.AreEqual("+High\n+Low\n", File.ReadAllText(profile));
+        }
+        finally { Directory.Delete(root, true); }
+    }
     private static readonly string[] ReversedOrder = ["zeta.archive", "Alpha.archive"];
     private static readonly string[] ExistingManagedOrder = ["Beta.archive", "Alpha.archive"];
     private static readonly string[] DirectOrder = ["Gamma.archive", "Alpha.archive", "Beta.archive"];
     private static readonly string[] InitialOrder = ["Alpha.archive", "zeta.archive"];
     private static readonly string[] ProfileInitialOrder = ["Alpha.archive", "Beta.archive"];
     private static readonly string[] UnknownImpactOrder = ["Alpha.archive", "Beta.archive", "Unreadable.archive"];
+
+    [TestMethod]
+    public void MultiMovePreservesOrderAndRejectsFixedOrSelectedDestinations()
+    {
+        ArchiveOrderWorkspaceViewModel view = new();
+        string[] initial = ["A", "B", "C", "D", "E"];
+        view.SetProposedOrder(initial);
+        view.Place(["B", "D"], ArchivePlacement.Up);
+        Assert.AreEqual("BADCE", string.Concat(view.ProposedOrder));
+        view.Place(["B", "D"], ArchivePlacement.Down);
+        CollectionAssert.AreEqual(initial, view.ProposedOrder.ToArray());
+        view.Place(["D", "B"], ArchivePlacement.Top);
+        Assert.AreEqual("BDACE", string.Concat(view.ProposedOrder));
+        view.Place(["B", "D"], ArchivePlacement.Down);
+        Assert.AreEqual("ABDCE", string.Concat(view.ProposedOrder));
+        view.Place(["D", "B"], ArchivePlacement.Up);
+        Assert.AreEqual("BDACE", string.Concat(view.ProposedOrder));
+        view.Place(["D", "B"], ArchivePlacement.After, "C");
+        Assert.AreEqual("ACBDE", string.Concat(view.ProposedOrder));
+        view.Place(["D", "B"], ArchivePlacement.Bottom);
+        Assert.AreEqual("ACEBD", string.Concat(view.ProposedOrder));
+        Assert.Throws<ArchiveOrderException>(() => view.Place(["D", "B"], ArchivePlacement.Before, "D"));
+        Assert.Throws<ArchiveOrderException>(() => view.Place(["D", "REDmod/R/R.archive"], ArchivePlacement.Top));
+        Assert.AreEqual("ACEBD", string.Concat(view.ProposedOrder));
+    }
+
+    [TestMethod]
+    public void UndoThatRestoresTheFileButCannotRefreshDoesNotOfferAnotherUndo()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string list = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "profiles", "Test")).FullName, "modlist.txt");
+            File.WriteAllText(list, "+Alpha\n+Beta\n");
+            foreach (string archive in ExistingManagedOrder)
+            {
+                string folder = Directory.CreateDirectory(Path.Combine(root, "mods", Path.GetFileNameWithoutExtension(archive), "archive", "pc", "mod")).FullName;
+                File.WriteAllText(Path.Combine(folder, archive), archive);
+            }
+            string destination = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "overwrite", "archive", "pc", "mod")).FullName, "modlist.txt");
+            const string original = "Alpha.archive\nBeta.archive\n";
+            File.WriteAllText(destination, original);
+            Mo2ArchiveProfile profile = Mo2ArchiveProfileScanner.ScanInstance(root, list);
+            bool undoing = false;
+            Mo2ArchiveProfile Refresh()
+            {
+                if (undoing && File.ReadAllText(destination) == original) throw new IOException("Profile refresh unavailable");
+                return Mo2ArchiveProfileScanner.ScanInstance(root, list);
+            }
+            ArchiveOrderWorkspaceViewModel view = new(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, () => []));
+            view.LoadProfile(profile, Mo2ArchiveWriteTargetResolver.Resolve(root, profile.OrderEvidence), root, Refresh);
+            view.SetResourceProviders(ProfileInstallationIdentity.Create(root), "Test", []);
+            view.SetProposedOrder(ExistingManagedOrder);
+            view.PreviewOrder();
+            view.ApplyOrder();
+            Assert.AreEqual(ArchiveMutation.Applied, view.LastMutation);
+            Assert.IsTrue(view.CanUndo);
+            Assert.IsTrue(File.Exists(view.BackupPath));
+            undoing = true;
+            Assert.Throws<IOException>(view.UndoLastApply);
+            Assert.AreEqual(ArchiveMutation.Restored, view.LastMutation);
+            Assert.AreEqual(original, File.ReadAllText(destination));
+            Assert.IsFalse(view.CanUndo);
+            Assert.IsFalse(view.HasPendingOrder);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
+    [DataRow(1, false, false)]
+    [DataRow(2, false, false)]
+    [DataRow(2, false, true)]
+    [DataRow(3, false, false)]
+    [DataRow(1, true, false)]
+    [DataRow(0, false, false)]
+    public void PriorityPreviewRechecksOrderAndOwnershipBeforeWriting(int changeAt, bool manual, bool replaceOwner)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string profile = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "profiles", "Main")).FullName, "modlist.txt");
+            File.WriteAllText(profile, "+Beta\n+Alpha\n");
+            foreach (string mod in ExistingManagedOrder)
+            {
+                string folder = Directory.CreateDirectory(Path.Combine(root, "mods", Path.GetFileNameWithoutExtension(mod), "archive", "pc", "mod")).FullName;
+                File.WriteAllText(Path.Combine(folder, mod), mod);
+            }
+            string order = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "overwrite", "archive", "pc", "mod")).FullName, "modlist.txt");
+            const string original = "Alpha.archive\nBeta.archive\n";
+            File.WriteAllText(order, original);
+            int refresh = 0;
+            Mo2ArchiveProfile Refresh()
+            {
+                if (++refresh == changeAt)
+                {
+                    if (replaceOwner) File.WriteAllText(Path.Combine(Path.GetDirectoryName(order)!, "Beta.archive"), "Beta.archive");
+                    else File.WriteAllText(profile, "+Alpha\n+Beta\n");
+                }
+                var captured = Mo2ArchiveProfileScanner.ScanInstance(root, profile);
+                if (changeAt == 3 && refresh == 2) File.WriteAllText(profile, "+Alpha\n+Beta\n");
+                return captured;
+            }
+            var scan = Mo2ArchiveProfileScanner.ScanInstance(root, profile);
+            ArchiveOrderWorkspaceViewModel view = new(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, () => []));
+            view.LoadProfile(scan, Mo2ArchiveWriteTargetResolver.Resolve(root, scan.OrderEvidence), root, Refresh);
+            view.SetResourceProviders(ProfileInstallationIdentity.Create(root), "Main", []);
+            view.SetMo2PriorityOrder();
+            if (manual) view.SetProposedOrder(ExistingManagedOrder);
+            view.PreviewOrder();
+            Assert.IsTrue(view.CanApply);
+            if (!manual && changeAt > 0)
+            {
+                StringAssert.Contains(Assert.Throws<ArchiveOrderException>(view.ApplyOrder).Message, "MO2 priority");
+                Assert.IsFalse(view.CanApply);
+                Assert.AreEqual(original, File.ReadAllText(order));
+            }
+            else
+            {
+                if (!manual) File.WriteAllText(profile, "# comment\n+Beta\n-Disabled\n+Alpha\n");
+                view.ApplyOrder();
+                CollectionAssert.AreEqual(ExistingManagedOrder, File.ReadAllLines(order));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
+    public void AcknowledgedMaintenanceOnlyReportsWinnersOutsideTheUnreadableRange()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string[] order = ["A.archive", "B.archive", "U.archive", "D.archive", "E.archive", "C.archive"];
+            var archives = order.Select(name => new Mo2Archive(name, name, Path.Combine(root, name), 1, new string('a', 64))).ToArray();
+            ArchiveOrderEvidence evidence = new(ArchiveOrderEvidenceKind.ManagedModlist, "Manual", null, "") { UnlistedArchives = ["C.archive"] };
+            Mo2ArchiveProfile profile = new("Main", Path.Combine(root, "modlist.txt"), archives, order, evidence);
+            var view = new ArchiveOrderWorkspaceViewModel();
+            string id = ProfileInstallationIdentity.Create("Manual", root);
+            view.LoadProfile(profile, new Mo2ArchiveWriteTarget(profile.ProfileModlistPath, "Manual", ModManagerKind.Manual), root, () => profile, id);
+            view.SetResourceProviders(id, "Main", [new("A.archive", 1, "one", "a"), new("B.archive", 1, "one", "b"), new("D.archive", 2, "two", "d"), new("E.archive", 2, "two", "e")]);
+            view.SetUnreadableArchives(["U.archive"]);
+            view.SetProposedOrder(["B.archive", "A.archive", "U.archive", "E.archive", "D.archive", "C.archive"]);
+            view.PreviewOrder();
+            Assert.IsFalse(view.CanApply);
+            view.UnknownImpactAcknowledged = true;
+            Assert.IsTrue(view.CanApply);
+            Assert.AreEqual("B.archive", view.WinnerDeltas.Single().AfterWinner);
+            StringAssert.Contains(view.PreviewStatus, "Known winner changes: 1.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
 
     [TestMethod]
     public void UnreadableArchiveChangeRequiresAcknowledgementAndStillBlocksCrossings()
@@ -278,6 +505,32 @@ public sealed class ArchiveOrderWorkspaceViewModelTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
+    }
+
+    [TestMethod]
+    public void ManualUndoChecksTheInventoryFromTheSaveEvenAfterRefresh()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string directory = Directory.CreateDirectory(Path.Combine(root, "archive", "pc", "mod")).FullName;
+            File.WriteAllText(Path.Combine(directory, "A.archive"), "A");
+            string path = Path.Combine(directory, "modlist.txt");
+            Mo2ArchiveProfile Refresh() => ManualArchiveProfileScanner.Scan(root);
+            var target = new Mo2ArchiveWriteTarget(path, "Game directory", ModManagerKind.Manual);
+            var view = new ArchiveOrderWorkspaceViewModel(() => new ArchiveOrderWriter(() => DateTimeOffset.UtcNow, () => []));
+            var profile = Refresh();
+            string id = ProfileInstallationIdentity.Create("Manual", root);
+            view.LoadProfile(profile, target, root, Refresh, id);
+            view.SetResourceProviders(id, profile.ProfileName, []);
+            view.PreviewPersistence(false);
+            view.ApplyOrder();
+            File.WriteAllText(Path.Combine(directory, "B.archive"), "B");
+            view.LoadProfile(Refresh(), target, root, Refresh, id, true);
+            StringAssert.Contains(Assert.Throws<ArchiveOrderException>(view.UndoLastApply).Message, "active archives changed");
+            Assert.AreEqual("A.archive", File.ReadAllText(path).Trim());
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [TestMethod]
@@ -821,7 +1074,9 @@ public sealed class ArchiveOrderWorkspaceViewModelTests
     }
 
     [TestMethod]
-    public void ManualApplyRollsBackWhenVortexDeploysDuringTheWrite()
+    [DataRow(false)]
+    [DataRow(true)]
+    public void ManualApplyRollsBackWhenVortexDeploysDuringTheWrite(bool afterReplacement)
     {
         string root = Path.Combine(Path.GetTempPath(), "conflict-studio-manual-write-vortex-race-" + Guid.NewGuid().ToString("N"));
         try
@@ -850,7 +1105,8 @@ public sealed class ArchiveOrderWorkspaceViewModelTests
             bool deployed = false;
             ArchiveOrderWriter writer = new(() => DateTimeOffset.UtcNow, () => [], path =>
             {
-                if (!deployed && string.Equals(Path.GetFullPath(path), Path.GetFullPath(orderPath), StringComparison.OrdinalIgnoreCase))
+                if (!deployed && string.Equals(Path.GetFullPath(path), Path.GetFullPath(orderPath), StringComparison.OrdinalIgnoreCase)
+                    && (!afterReplacement || File.ReadLines(path).First() == "Beta.archive"))
                 {
                     deployed = true;
                     WriteRoot(provider, "r6\\scripts\\deployed.reds", "deployed");
@@ -867,9 +1123,10 @@ public sealed class ArchiveOrderWorkspaceViewModelTests
             viewModel.SetProposedOrder(ExistingManagedOrder);
             viewModel.PreviewOrder();
 
-            ArchiveOrderException exception = Assert.ThrowsExactly<ArchiveOrderException>(viewModel.ApplyOrder);
-
-            StringAssert.Contains(exception.Message, "restored");
+            if (afterReplacement)
+                StringAssert.Contains(Assert.ThrowsExactly<ArchiveOrderException>(viewModel.ApplyOrder).Message, "restored");
+            else
+                Assert.ThrowsExactly<CrossManagerDeploymentException>(viewModel.ApplyOrder);
             Assert.AreEqual("Alpha.archive\r\nBeta.archive\r\n", File.ReadAllText(orderPath));
         }
         finally

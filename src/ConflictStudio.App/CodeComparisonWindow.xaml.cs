@@ -14,7 +14,7 @@ public sealed record CodeSourceChoice(CodeFindingParticipant Participant, CodeSo
 
     internal static string Describe(CodeFindingParticipant participant, int limit)
     {
-        string? value = participant.Role is CodeFindingParticipantRole.Replacement or CodeFindingParticipantRole.AddedMethod or CodeFindingParticipantRole.StopsContinuation or CodeFindingParticipantRole.SharedFlow
+        string? value = participant.Role is CodeFindingParticipantRole.Replacement or CodeFindingParticipantRole.AddedMethod or CodeFindingParticipantRole.StopsContinuation or CodeFindingParticipantRole.SharedFlow or CodeFindingParticipantRole.RepeatsCall or CodeFindingParticipantRole.ChangesResult
             ? null : participant.NormalizedValue ?? participant.ValueType ?? participant.Member;
         if (string.IsNullOrWhiteSpace(value)) return participant.RoleLabel;
         if (value.Length > limit)
@@ -64,6 +64,8 @@ public partial class CodeComparisonWindow : Window
         _reader = reader;
         _findingSummary = item.Summary;
         InitializeComponent();
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         InitializeSourceNavigation(item, contributors ?? comparisons.SelectMany(value => value.Participants).SelectMany(value => value.Sources).ToArray(), references, editorPreferences);
         TargetTextBlock.Text = item.Target;
         WitnessComboBox.ItemsSource = comparisons.Select(value => new CodeWitnessChoice(value)).ToArray();
@@ -339,7 +341,11 @@ public partial class CodeComparisonWindow : Window
         FileAction(sender, file => ComparisonStatusTextBlock.Text = SourceFileActions.OpenAtLine(file, source.FocusStartLine, _editorPreferences.Load()).Status);
     }
     private void ShowFolderClicked(object sender, RoutedEventArgs e) => FileAction(sender, SourceFileActions.ShowInFolder);
-    private void CopyPathClicked(object sender, RoutedEventArgs e) => FileAction(sender, file => Clipboard.SetText(file.PhysicalPath!));
+    private void CopyPathClicked(object sender, RoutedEventArgs e) => FileAction(sender, file =>
+    {
+        Clipboard.SetText(file.PhysicalPath!);
+        ComparisonStatusTextBlock.Text = $"Copied the path for {file.Label}.";
+    });
 
     private void FileAction(object sender, Action<SourceFileLocation> action)
     {

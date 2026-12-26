@@ -1,0 +1,1 @@
+Check file conflicts, compare mods and preview archive load order changes. Windows x64. For Vortex, install the full ZIP through Extensions and restart. For MO2 or manual installs, extract the ZIP to a separate folder.

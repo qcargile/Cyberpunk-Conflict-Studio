@@ -1,7 +1,7 @@
 <Window x:Class="ConflictStudio.App.CodeComparisonWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Source comparison" Width="1320" Height="860" MinWidth="900" MinHeight="600"
+        Title="Source comparison" Width="1280" Height="820" MinWidth="860" MinHeight="580"
         WindowStartupLocation="CenterOwner" Background="#070B0F" Foreground="#F2F6F7" FontFamily="Segoe UI">
     <Window.Resources>
         <Style x:Key="ContributorText" TargetType="TextBlock">
@@ -10,7 +10,7 @@
             <Setter Property="Margin" Value="3,0" />
         </Style>
     </Window.Resources>
-    <Grid Margin="18" Background="#070B0F" SizeChanged="ComparisonLayoutChanged">
+    <Grid Margin="12" Background="#070B0F" SizeChanged="ComparisonLayoutChanged">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -18,16 +18,17 @@
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
-        <StackPanel Margin="0,0,0,14">
-            <TextBlock Text="Source comparison" Foreground="#00F0FF" FontSize="13" />
-            <TextBlock x:Name="TargetTextBlock" Margin="0,5,0,0" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
-            <ComboBox x:Name="WitnessComboBox" Margin="0,9,0,0" SelectionChanged="WitnessSelectionChanged" Visibility="Collapsed" />
+        <ScrollViewer x:Name="ComparisonSummary" Grid.RowSpan="2" VerticalScrollBarVisibility="Auto" MaxHeight="240" Margin="0,0,0,8">
+        <StackPanel>
+        <StackPanel Margin="0,0,0,8">
+            <TextBlock x:Name="TargetTextBlock" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <ComboBox x:Name="WitnessComboBox" Margin="0,7,0,0" SelectionChanged="WitnessSelectionChanged" Visibility="Collapsed" AutomationProperties.Name="Issue to compare" />
             <TextBlock x:Name="WitnessTitleTextBlock" Margin="0,8,0,0" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap" />
-            <TextBlock x:Name="ExplanationTextBlock" Margin="0,7,0,0" Foreground="#BAC7C5" TextWrapping="Wrap" MaxHeight="64" />
+            <TextBlock x:Name="ExplanationTextBlock" Margin="0,7,0,0" Foreground="#BAC7C5" TextWrapping="Wrap" />
             <TextBlock x:Name="ScopeTextBlock" Margin="0,5,0,0" Foreground="#8EA2AD" TextWrapping="Wrap" />
-            <TextBlock x:Name="BoundaryTextBlock" Margin="0,5,0,0" Foreground="#8EA2AD" TextWrapping="Wrap" MaxHeight="42" />
+            <TextBlock x:Name="BoundaryTextBlock" Margin="0,5,0,0" Foreground="#8EA2AD" TextWrapping="Wrap" />
         </StackPanel>
-        <Expander x:Name="ContributorsExpander" Grid.Row="1" Margin="0,0,0,8">
+        <Expander x:Name="ContributorsExpander" Expanded="ShowContributors" Margin="0,0,0,4">
             <Expander.Header><TextBlock x:Name="ContributorsTitleTextBlock" Text="Contributors and source context" /></Expander.Header>
             <StackPanel Margin="0,6,0,0">
                 <TextBlock Text="Display order does not establish execution order. Only marked operations support the selected issue." Foreground="#8EA2AD" TextWrapping="Wrap" />
@@ -51,7 +52,9 @@
                 </DockPanel>
             </StackPanel>
         </Expander>
-        <DockPanel Grid.Row="2" Margin="0,0,0,12">
+        </StackPanel>
+        </ScrollViewer>
+        <DockPanel Grid.Row="2" Margin="0,0,0,8">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                 <ComboBox x:Name="ComparisonFontComboBox" Width="75" Margin="0,0,8,0" SelectionChanged="ComparisonFontChanged" AutomationProperties.Name="Comparison text size">
                     <ComboBoxItem Tag="11">11 px</ComboBoxItem><ComboBoxItem Tag="13" IsSelected="True">13 px</ComboBoxItem><ComboBoxItem Tag="15">15 px</ComboBoxItem><ComboBoxItem Tag="17">17 px</ComboBoxItem><ComboBoxItem Tag="20">20 px</ComboBoxItem><ComboBoxItem Tag="24">24 px</ComboBoxItem>
@@ -72,12 +75,12 @@
             </StackPanel>
         </DockPanel>
         <Grid Grid.Row="3" Grid.IsSharedSizeScope="True">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="12" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="290" /><ColumnDefinition Width="12" /><ColumnDefinition Width="*" MinWidth="290" /></Grid.ColumnDefinitions>
             <Grid>
                 <Grid.RowDefinitions><RowDefinition Height="Auto" SharedSizeGroup="SourceSelector" /><RowDefinition Height="Auto" SharedSizeGroup="SourcePath" /><RowDefinition Height="Auto" SharedSizeGroup="SourceStatus" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                 <StackPanel>
                     <TextBlock x:Name="LeftRoleTextBlock" Margin="0,0,0,6" FontWeight="SemiBold" Foreground="#FFD884" TextWrapping="Wrap" MaxHeight="42" />
-                    <ComboBox x:Name="LeftSourceComboBox" SelectionChanged="SourceSelectionChanged" />
+                    <ComboBox x:Name="LeftSourceComboBox" SelectionChanged="SourceSelectionChanged" AutomationProperties.Name="First operation" />
                 </StackPanel>
                 <TextBox x:Name="LeftPathTextBox" Grid.Row="1" Margin="0,7,0,0" IsReadOnly="True" Background="#090F14" Foreground="#BAC7C5" BorderThickness="0" TextWrapping="Wrap" MaxHeight="52" VerticalScrollBarVisibility="Auto" />
                 <TextBlock x:Name="LeftStatusTextBlock" Grid.Row="2" Margin="0,7,0,7" Foreground="#8EA2AD" TextWrapping="Wrap" />
@@ -94,7 +97,7 @@
                 <Grid.RowDefinitions><RowDefinition Height="Auto" SharedSizeGroup="SourceSelector" /><RowDefinition Height="Auto" SharedSizeGroup="SourcePath" /><RowDefinition Height="Auto" SharedSizeGroup="SourceStatus" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                 <StackPanel>
                     <TextBlock x:Name="RightRoleTextBlock" Margin="0,0,0,6" FontWeight="SemiBold" Foreground="#FFD884" TextWrapping="Wrap" MaxHeight="42" />
-                    <ComboBox x:Name="RightSourceComboBox" SelectionChanged="SourceSelectionChanged" />
+                    <ComboBox x:Name="RightSourceComboBox" SelectionChanged="SourceSelectionChanged" AutomationProperties.Name="Second operation" />
                 </StackPanel>
                 <TextBox x:Name="RightPathTextBox" Grid.Row="1" Margin="0,7,0,0" IsReadOnly="True" Background="#090F14" Foreground="#BAC7C5" BorderThickness="0" TextWrapping="Wrap" MaxHeight="52" VerticalScrollBarVisibility="Auto" />
                 <TextBlock x:Name="RightStatusTextBlock" Grid.Row="2" Margin="0,7,0,7" Foreground="#8EA2AD" TextWrapping="Wrap" />
@@ -107,6 +110,8 @@
                 </WrapPanel>
             </Grid>
         </Grid>
-        <TextBlock x:Name="ComparisonStatusTextBlock" Grid.Row="4" Margin="0,10,0,0" Foreground="#8EA2AD" TextWrapping="Wrap" />
+        <ScrollViewer Grid.Row="4" MaxHeight="56" VerticalScrollBarVisibility="Auto">
+            <TextBlock x:Name="ComparisonStatusTextBlock" Margin="0,8,0,0" Foreground="#AEC1CB" TextWrapping="Wrap" />
+        </ScrollViewer>
     </Grid>
 </Window>

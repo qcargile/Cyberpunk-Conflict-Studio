@@ -15,7 +15,7 @@ public sealed record ArchiveResourceNode(ArchiveResourceOutcome Outcome, Archive
         ArchiveTreeTone.Winning => OverriddenArchives.Length > 0 ? "Overrides: " + string.Join(", ", OverriddenArchives)
             : Outcome.Disposition == ArchiveResourceDisposition.WinningAndLosing ? "Lower-priority archives not recorded" : "Effective file",
         ArchiveTreeTone.Losing => "Winner: " + (Outcome.WinnerArchive ?? "can't determine"),
-        ArchiveTreeTone.Same => "Identical copy in: " + string.Join(", ", OtherArchives),
+        ArchiveTreeTone.Same => Outcome.WinnerArchive is { Length: > 0 } winner ? $"Matches the winning copy in {winner}" : "Identical content recorded",
         ArchiveTreeTone.Unknown => "Winner cannot be determined",
         _ => "Only in this archive"
     };
@@ -44,12 +44,14 @@ public sealed class ArchiveConflictNode : INotifyPropertyChanged
     }
 
     public ArchiveConflictSummary Summary { get; }
+    internal double ExpandedContentHeight { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;
     public IReadOnlyList<ArchiveConflictGroupNode> Children { get; }
     public string ArchiveName => Summary.ArchiveName;
     public string Provider => Summary.Provider;
     public int OrderPosition => (Summary.OrderPosition ?? -1) + 1;
-    public int WinningCount => Children.Where(value => value.Tone == ArchiveTreeTone.Winning).Sum(value => value.Children.Count);
+    public int WinningCount => Children.Where(value => value.Tone == ArchiveTreeTone.Winning)
+        .Sum(group => group.Children.Count(file => file.Outcome.Disposition == ArchiveResourceDisposition.Winning));
     public int LosingCount => Children.Where(value => value.Tone == ArchiveTreeTone.Losing).Sum(value => value.Children.Count);
     public int SameCount => Children.Where(value => value.Tone == ArchiveTreeTone.Same).Sum(value => value.Children.Count);
     public int UnknownCount => Children.Where(value => value.Tone == ArchiveTreeTone.Unknown).Sum(value => value.Children.Count);
@@ -123,7 +125,9 @@ public sealed class ArchiveConflictTreeViewModel
     {
         HashSet<ulong> same = summary.Redundant.Select(value => value.ResourceHash).ToHashSet();
         List<ArchiveConflictGroupNode> groups = [];
-        Add(groups, summary.ArchiveName, "Winning", ArchiveTreeTone.Winning, summary.Winning.Where(value => !same.Contains(value.ResourceHash)), search);
+        string winningLabel = summary.Winning.Any(file => file.Disposition == ArchiveResourceDisposition.WinningAndLosing)
+            ? "Overrides lower copies" : "Winning";
+        Add(groups, summary.ArchiveName, winningLabel, ArchiveTreeTone.Winning, summary.Winning.Where(value => !same.Contains(value.ResourceHash)), search);
         Add(groups, summary.ArchiveName, "Losing", ArchiveTreeTone.Losing, summary.Losing.Where(value => !same.Contains(value.ResourceHash)), search);
         Add(groups, summary.ArchiveName, "Same content", ArchiveTreeTone.Same, summary.Redundant, search);
         Add(groups, summary.ArchiveName, "Can't determine", ArchiveTreeTone.Unknown, summary.Unresolved, search);

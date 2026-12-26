@@ -25,7 +25,7 @@ public sealed class Mo2ArchiveWriteTargetTests
     }
 
     [TestMethod]
-    public void ResolveUpdatesThePhysicalProviderThatOwnsTheActiveOrder()
+    public void ResolveProtectsTheProviderThatSuppliesTheActiveOrder()
     {
         string root = Path.Combine(Path.GetTempPath(), "conflict-studio-mo2-owner-" + Guid.NewGuid().ToString("N"));
         try
@@ -37,8 +37,8 @@ public sealed class Mo2ArchiveWriteTargetTests
 
             Mo2ArchiveWriteTarget target = Mo2ArchiveWriteTargetResolver.Resolve(root, evidence);
 
-            Assert.AreEqual(Path.GetFullPath(path), target.ModlistPath);
-            Assert.AreEqual("Modlist Settings", target.Provider);
+            Assert.AreEqual(Path.Combine(root, "overwrite", "archive", "pc", "mod", "modlist.txt"), target.ModlistPath);
+            Assert.AreEqual("Overwrite", target.Provider);
         }
         finally
         {

@@ -38,12 +38,11 @@ public sealed class ProfileViewStateStore
     private const double MaximumColumnWidth = 1600;
     private const double MinimumDetailFraction = 0.15;
     private const double MaximumDetailFraction = 0.85;
-    private const int TabCount = 4;
     private static readonly string[] CodeViews = ["Actionable", "Proven", "NeedsDecision", "Reviewed", "Compatible", "All"];
     private static readonly string[] CodeSurfaces = ["All", "VirtualFile", "ScriptAndTweak", "SharedState", "ArchiveXl", "Diagnostic"];
     private static readonly string[] SortDirections = ["Ascending", "Descending"];
     private static readonly string[] HistoryReferences = ["previous", "baseline"];
-    private static readonly string[] HistoryFilters = ["Changes", "All", "New", "Changed", "NoLongerDetected", "Unchanged"];
+    private static readonly string[] HistoryFilters = ["Changes", "All", "New", "Changed", "NoLongerDetected", "Unchanged", "Winners", "Providers", "Unlisted", "Expired"];
     private static readonly JsonSerializerOptions Options = CreateOptions();
     private readonly string _viewsDirectory;
 
@@ -141,7 +140,7 @@ public sealed class ProfileViewStateStore
             ArchiveFileFilter = BoundedOrDefault(state.ArchiveFileFilter, string.Empty),
             Columns = NormalizeColumns(state.Columns),
             CodeDetailFraction = double.IsFinite(state.CodeDetailFraction) ? Math.Clamp(state.CodeDetailFraction, MinimumDetailFraction, MaximumDetailFraction) : 0.6,
-            SelectedTab = state.SelectedTab is >= 0 and < TabCount ? state.SelectedTab : 0,
+            SelectedTab = state.SelectedTab is >= 0 and <= 3 ? state.SelectedTab : 0,
             HistoryReference = AllowedOrDefault(state.HistoryReference, HistoryReferences, "previous"),
             HistoryFilter = AllowedOrDefault(state.HistoryFilter, HistoryFilters, "Changes")
         };

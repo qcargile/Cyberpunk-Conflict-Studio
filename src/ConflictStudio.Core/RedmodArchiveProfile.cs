@@ -282,7 +282,12 @@ public static class RedmodArchiveProfileScanner
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 failures.Add(new SourceAnalysisFailure(provider.Name, path, "REDmod order", exception.Message));
-                return (alphabetical, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, provider.Name, path, "The active REDmod order file could not be read.") { AbsentSources = absentSources.ToArray(), ProblemLane = ArchiveOrderProblemLane.Redmod });
+                return (alphabetical, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, provider.Name, path, "The active REDmod order file could not be read.")
+                {
+                    AbsentSources = absentSources.ToArray(),
+                    ProblemLane = ArchiveOrderProblemLane.Redmod,
+                    RedmodOrderUnreadable = true
+                });
             }
             string[] entries = System.Text.Encoding.UTF8.GetString(orderBytes).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(value => value.Trim().TrimStart('\uFEFF')).Where(value => value.Length > 0).ToArray();
             Dictionary<string, string> source = new(StringComparer.OrdinalIgnoreCase) { [Path.GetFullPath(path)] = Convert.ToHexStringLower(SHA256.HashData(orderBytes)) };
@@ -340,6 +345,11 @@ public static class PackedArchiveTopology
             SourceFingerprints = legacyEvidence.SourceFingerprints.Concat(redmods.OrderEvidence.SourceFingerprints).ToDictionary(value => value.Key, value => value.Value, StringComparer.OrdinalIgnoreCase),
             AbsentSources = legacyEvidence.AbsentSources.Concat(redmods.OrderEvidence.AbsentSources).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             ProblemLane = problemLane,
+            LegacyOrderIssue = legacyEvidence.Kind == ArchiveOrderEvidenceKind.Unresolved
+                && legacyEvidence.IncompleteArchiveLane == ArchiveOrderProblemLane.None
+                ? legacyEvidence.IsRepairableLegacyOrder ? "Review the proposed archive repair when all inputs are ready." : legacyEvidence.Message
+                : null,
+            RedmodOrderUnreadable = redmods.OrderEvidence.RedmodOrderUnreadable,
             IncompleteArchiveLane = CombineLanes(legacyEvidence.IncompleteArchiveLane, redmods.OrderEvidence.IncompleteArchiveLane)
         };
         return new Mo2ArchiveProfile(legacy.ProfileName, legacy.ProfileModlistPath, [.. legacy.Archives, .. redmods.Archives], [.. legacy.EffectiveOrder, .. redmods.EffectiveOrder], evidence) { Failures = [.. legacy.Failures, .. redmods.Failures] };

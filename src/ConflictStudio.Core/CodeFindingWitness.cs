@@ -32,7 +32,9 @@ public enum CodeFindingParticipantRole
     Replacement,
     StopsContinuation,
     SharedFlow,
-    RuntimeWrite
+    RuntimeWrite,
+    RepeatsCall,
+    ChangesResult
 }
 
 public enum CodeEvidenceOperationKind
@@ -129,7 +131,10 @@ public sealed record CodeFindingWitness(
             CodeFindingWitnessKind.ScalarValue or CodeFindingWitnessKind.RecordDeclaration => DifferentValues(left, right),
             CodeFindingWitnessKind.DuplicateMemberDeclaration => left.Role == right.Role && left.Kind == right.Kind,
             CodeFindingWitnessKind.ExclusiveReplacement => left.Role == CodeFindingParticipantRole.Replacement && right.Role == CodeFindingParticipantRole.Replacement && ReplacementBodiesDiffer(left, right),
-            CodeFindingWitnessKind.FlowInterruption => Opposite(left, right, CodeFindingParticipantRole.StopsContinuation, CodeFindingParticipantRole.SharedFlow),
+            CodeFindingWitnessKind.FlowInterruption => !SameProvider(left, right) &&
+                (left.Role is CodeFindingParticipantRole.StopsContinuation or CodeFindingParticipantRole.RepeatsCall
+                || right.Role is CodeFindingParticipantRole.StopsContinuation or CodeFindingParticipantRole.RepeatsCall
+                || left.Role == CodeFindingParticipantRole.ChangesResult && right.Role == CodeFindingParticipantRole.ChangesResult),
             CodeFindingWitnessKind.DeclarationRuntimeValue => DeclarationAndRuntimeDiffer(left, right),
             CodeFindingWitnessKind.RuntimeValue => left.Role == CodeFindingParticipantRole.RuntimeWrite && right.Role == CodeFindingParticipantRole.RuntimeWrite && !SameProvider(left, right) && ScalarValuesDiffer(left.NormalizedValue, right.NormalizedValue),
             _ => false
@@ -405,10 +410,16 @@ internal sealed class CodeFindingWitnessBuilder
             Add(witnesses, Create(evidenceSha256, CodeFindingWitnessKind.DuplicateMemberDeclaration, "Repeated added field", "Separate declarations add the same RedScript field.", "The declarations are evidence even when their text matches. RedScript startup output is still needed to establish the compiler result.", finding.Target, participants));
         }
         RedScriptFlowEvidence[] comparableFlows = flows.Where(value => value.Kind != RedScriptFlowKind.Add).ToArray();
-        if (comparableFlows.Length > 1 && comparableFlows.Any(StopsContinuation))
+        if (RedScriptFlowEvidenceAnalyzer.NeedsWrapperReview(comparableFlows))
         {
-            CodeFindingParticipant[] participants = comparableFlows.Select(value => FlowParticipant(value, StopsContinuation(value) ? CodeFindingParticipantRole.StopsContinuation : CodeFindingParticipantRole.SharedFlow, StopsContinuation(value) ? "May stop continuation" : "Shares method")).ToArray();
-            Add(witnesses, Create(evidenceSha256, CodeFindingWitnessKind.FlowInterruption, "Continuation paths differ", "One implementation can stop before another implementation continues.", "This is a source control-flow relationship. It does not establish runtime callback order or a gameplay failure.", finding.Target, participants));
+            CodeFindingParticipant[] participants = comparableFlows.Select(value => FlowParticipant(value, value.Effect switch
+            {
+                WrapperEffect.NoForwarding or WrapperEffect.ConditionalForwarding => CodeFindingParticipantRole.StopsContinuation,
+                WrapperEffect.RepeatedForwarding => CodeFindingParticipantRole.RepeatsCall,
+                WrapperEffect.ChangesResult => CodeFindingParticipantRole.ChangesResult,
+                _ => CodeFindingParticipantRole.SharedFlow
+            }, value.WrapperDescription)).ToArray();
+            Add(witnesses, Create(evidenceSha256, CodeFindingWitnessKind.FlowInterruption, "Wrapper behavior", "Compare how the wrappers invoke the next implementation and use its result.", "The source does not establish runtime order or a gameplay failure.", finding.Target, participants));
         }
     }
 
@@ -492,9 +503,6 @@ internal sealed class CodeFindingWitnessBuilder
             return value with { OperationOccurrence = occurrence, OperationId = CodeOperationIdentity.FieldId(target, value, occurrence) };
         }).ToArray();
     }
-
-    private static bool StopsContinuation(RedScriptFlowEvidence flow)
-        => flow.Kind == RedScriptFlowKind.Replace || flow.Kind == RedScriptFlowKind.Wrap && flow.Continuation is RedScriptContinuationEvidence.Missing or RedScriptContinuationEvidence.EarlyReturnBeforeContinuation;
 
     private static string TweakValueType(TweakOperationKind kind) => kind switch
     {

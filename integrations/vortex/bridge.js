@@ -1,6 +1,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+const rollbackSnapshots = new WeakMap();
 
 function createContext(input) {
   const identity = {
@@ -13,6 +14,7 @@ function createContext(input) {
     deployedWinners: sortObject(input.deployedWinners),
     archiveOrder: [...input.archiveOrder],
     archiveOrderSha256: input.archiveOrderSha256,
+    ...(input.archiveOrderUnavailable === true ? { archiveOrderUnavailable: true } : {}),
     deploymentInventoryComplete: input.deploymentInventoryComplete === true,
     deploymentFileCount: input.deploymentFileCount || 0,
     relevantDeploymentFileCount: input.relevantDeploymentFileCount || 0,
@@ -43,14 +45,16 @@ async function applyOrderRequest(request, context, now = new Date(), guards = {}
     const proposedNames = new Set(request.proposedOrder.map((entry) => entry.toLowerCase()));
     if (expectedNames.size !== request.proposedOrder.length || proposedNames.size !== request.proposedOrder.length || [...expectedNames].some((name) => !proposedNames.has(name))) throw new Error("The proposed archive order does not contain every deployed archive exactly once.");
   }
-  const current = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+  const current = readOptionalOrder(orderPath);
   const currentSha = current === null ? null : sha(current);
   if (currentSha !== request.expectedOrderSha256) throw new Error("The deployed archive order changed after Conflict Studio previewed it.");
   fs.mkdirSync(archiveRoot, { recursive: true });
   const output = request.restorePrevious === true ? restoreBytes(request.restoreBackupPath, orderPath) : mergeOrder(current, request.proposedOrder);
+  if (request.restorePrevious === true && request.expectedRestoreSha256 !== undefined && (output === null ? null : sha(output)) !== request.expectedRestoreSha256)
+    throw new Error("The Vortex archive backup changed after the order was applied. The current order was left untouched.");
   const backupPath = current === null ? null : `${orderPath}.${request.requestId}.bak`;
   if (backupPath !== null) {
-    fs.writeFileSync(backupPath, current);
+    fs.writeFileSync(backupPath, current, { flag: "wx" });
     const verifiedBackup = fs.readFileSync(backupPath);
     if (!verifiedBackup.equals(current)) {
       fs.unlinkSync(backupPath);
@@ -76,10 +80,10 @@ async function applyOrderRequest(request, context, now = new Date(), guards = {}
       fs.renameSync(temporary, orderPath);
       replaced = true;
     }
-    const verified = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+    const verified = readOptionalOrder(orderPath);
     if (output === null ? verified !== null : verified === null || !verified.equals(output)) throw new Error("The Vortex archive order did not verify after writing.");
-    return {
-      schemaVersion: request.schemaVersion,
+    const response = {
+      schemaVersion: request.schemaVersion === 1 ? 1 : 2,
       requestId: request.requestId,
       applied: true,
       message: request.restorePrevious === true ? "Vortex restored and verified the previous archive order." : "Vortex applied and verified the archive order.",
@@ -87,12 +91,14 @@ async function applyOrderRequest(request, context, now = new Date(), guards = {}
       writtenSha256: verified === null ? null : sha(verified),
       completedAtUtc: new Date().toISOString(),
     };
+    rollbackSnapshots.set(response, { orderPath, bytes: current, sha256: currentSha });
+    return response;
   } catch (error) {
     if (!replaced) {
       if (backupPath !== null && fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
       throw error;
     }
-    const afterFailure = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+    const afterFailure = readOptionalOrder(orderPath);
     if (output === null ? afterFailure !== null : afterFailure === null || !afterFailure.equals(output)) throw new Error(`The Vortex archive order changed during verification; automatic rollback was not attempted: ${error instanceof Error ? error.message : String(error)}`);
     if (current === null)
     {
@@ -102,7 +108,7 @@ async function applyOrderRequest(request, context, now = new Date(), guards = {}
     {
       fs.writeFileSync(orderPath, current);
     }
-    const restored = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+    const restored = readOptionalOrder(orderPath);
     if (current === null ? restored !== null : restored === null || !restored.equals(current)) throw new Error(`The Vortex archive order rollback did not verify: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   } finally {
@@ -123,20 +129,19 @@ function restoreBytes(backupPath, orderPath) {
 function rollbackOrder(response, context) {
   if (!response || response.applied !== true) return;
   const orderPath = path.join(context.gameRoot, "archive", "pc", "mod", "modlist.txt");
-  const current = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+  const original = rollbackSnapshots.get(response);
+  if (!original || original.orderPath !== orderPath || (original.bytes === null ? null : sha(original.bytes)) !== original.sha256)
+    throw new Error("The original Vortex archive order could not be verified. The current order was left untouched.");
+  const current = readOptionalOrder(orderPath);
   const currentSha = current === null ? null : sha(current);
   if (currentSha !== response.writtenSha256) throw new Error("The Vortex archive order changed again before the previous order could be restored. The newer change was left untouched.");
-  const restoredBytes = restoreBytes(response.backupPath, orderPath);
-  if (response.backupPath === null)
-  {
-    if (fs.existsSync(orderPath)) fs.unlinkSync(orderPath);
+  if (original.bytes === null) {
+    if (current !== null) fs.unlinkSync(orderPath);
+  } else {
+    fs.writeFileSync(orderPath, original.bytes, { flag: current === null ? "wx" : "w" });
   }
-  else
-  {
-    fs.copyFileSync(response.backupPath, orderPath);
-  }
-  const restored = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
-  if (restoredBytes === null ? restored !== null : restored === null || !restored.equals(restoredBytes)) throw new Error("The Vortex archive order rollback did not verify.");
+  const restored = readOptionalOrder(orderPath);
+  if ((restored === null ? null : sha(restored)) !== original.sha256) throw new Error("The Vortex archive order rollback did not verify.");
 }
 
 async function completeOrder(response, context, refresh, publish) {
@@ -150,6 +155,8 @@ async function completeOrder(response, context, refresh, publish) {
     try { await refresh(); }
     catch {}
     throw error;
+  } finally {
+    rollbackSnapshots.delete(response);
   }
 }
 
@@ -175,8 +182,10 @@ function createOrderSession(request, readRequest, readLease, publishProgress, no
 }
 
 function requireRequest(request, context, now, guards) {
-  if (![1, 2].includes(request.schemaVersion) || !/^[0-9a-f]{32}$/.test(request.requestId) || request.contextId !== context.contextId || request.profileId !== context.profileId) throw new Error("The archive order request is invalid or does not match the current Vortex profile information.");
+  if (![1, 2, 3].includes(request.schemaVersion) || !/^[0-9a-f]{32}$/.test(request.requestId) || request.contextId !== context.contextId || request.profileId !== context.profileId) throw new Error("The archive order request is invalid or does not match the current Vortex profile information.");
+  if (request.schemaVersion === 3 && request.restorePrevious === true && request.expectedRestoreSha256 === undefined) throw new Error("The archive order restore request is missing the original verification code. Scan again before retrying.");
   if (!context.deploymentFresh) throw new Error("Deploy the active Vortex profile before applying an archive order.");
+  if (context.archiveOrderUnavailable) throw new Error("Vortex could not read the archive order. Check modlist.txt access and refresh the profile.");
   if (!Array.isArray(request.inventory) || !Array.isArray(request.proposedOrder)) throw new Error("The archive order request is incomplete.");
   const requestedAt = new Date(request.requestedAtUtc);
   const expiresAt = new Date(request.expiresAtUtc);
@@ -186,7 +195,7 @@ function requireRequest(request, context, now, guards) {
 }
 
 function requireRequestTime(request, now, guards) {
-  if (request.schemaVersion === 2) {
+  if (request.schemaVersion === 2 || request.schemaVersion === 3) {
     if (!guards.authorize) throw new Error("Archive verification requires permission from Conflict Studio.");
     guards.authorize();
     return;
@@ -205,7 +214,7 @@ async function requireWriteAuthorized(request, context, archiveRoot, orderPath, 
   if (gameRunning()) throw new Error("Archive order cannot be written while Cyberpunk2077 is running.");
   requireRequestTime(request, currentTime(), guards);
   if (currentRevision && currentRevision() !== guards.expectedRevision) throw new Error("The active Vortex profile changed during archive-order preparation. Scan again before applying.");
-  const current = fs.existsSync(orderPath) ? fs.readFileSync(orderPath) : null;
+  const current = readOptionalOrder(orderPath);
   const currentOrderSha = current === null ? null : sha(current);
   if (currentOrderSha !== currentSha) throw new Error("The deployed archive order changed after Conflict Studio previewed it.");
 }
@@ -221,12 +230,34 @@ async function archiveInventoryAsync(archiveRoot, options = {}) {
   return inventory;
 }
 
+function readArchiveOrder(archiveRoot) {
+  let contents;
+  try { contents = readOptionalOrder(path.join(archiveRoot, "modlist.txt")); }
+  catch (error) {
+    if (!error.code) throw error;
+    return { archiveOrder: [], archiveOrderSha256: null, archiveOrderUnavailable: true };
+  }
+  if (contents === null) return { archiveOrder: archiveNames(archiveRoot), archiveOrderSha256: null };
+  return {
+    archiveOrder: contents.toString("utf8").split(/[\r\n]/).map(entry => entry.trim()).filter(Boolean),
+    archiveOrderSha256: sha(contents),
+  };
+}
+
+function readOptionalOrder(orderPath) {
+  try { return fs.readFileSync(orderPath); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 function archiveNames(archiveRoot) {
   if (!fs.existsSync(archiveRoot)) return [];
   return fs.readdirSync(archiveRoot, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".archive"))
     .map((entry) => entry.name)
-    .sort((left, right) => left.localeCompare(right));
+    .sort();
 }
 
 async function selectDeploymentWinners(manifests, modPaths, gameRoot, mods, yieldEvery = 2000, yieldNow = () => new Promise((resolve) => setImmediate(resolve))) {
@@ -342,10 +373,12 @@ function sameInventory(left, right) {
 function mergeOrder(existing, proposedOrder) {
   if (existing === null) return Buffer.from(`${proposedOrder.join("\r\n")}\r\n`, "utf8");
   const archives = [...proposedOrder];
+  const active = new Set(archives.map(name => name.toLowerCase()));
   let index = 0;
   const lines = [];
-  for (const entry of existing.toString("utf8").split(/\r?\n/).map((value) => value.trim()).filter(Boolean)) {
-    if (entry.toLowerCase().endsWith(".archive")) {
+  for (const entry of existing.toString("utf8").split(/[\r\n]/).map((value) => value.trim()).filter(Boolean)) {
+    const comment = entry.startsWith("#") || entry.startsWith(";") || entry.startsWith("//");
+    if (entry.toLowerCase().endsWith(".archive") && (!comment || active.has(entry.toLowerCase()))) {
       if (index < archives.length) lines.push(archives[index++]);
     } else {
       lines.push(entry);
@@ -363,4 +396,4 @@ function sha(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
-module.exports = { applyOrderRequest, archiveInventory, archiveInventoryAsync, archiveNames, completeOrder, createContext, createOrderSession, isRelevantDeploymentPath, rollbackOrder, selectDeploymentWinners, sha, shaFile };
+module.exports = { applyOrderRequest, archiveInventory, archiveInventoryAsync, archiveNames, completeOrder, createContext, createOrderSession, isRelevantDeploymentPath, readArchiveOrder, rollbackOrder, selectDeploymentWinners, sha, shaFile };

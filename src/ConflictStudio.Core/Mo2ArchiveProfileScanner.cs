@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -12,8 +10,26 @@ public enum ArchiveOrderEvidenceKind { ManagedModlist, FilenameFallback, Unresol
 
 public enum ArchiveOrderProblemLane { None, Legacy, Redmod, Combined }
 
+public sealed record Mo2ArchivePriority(string[] Providers, string[] ProposedOrder, string? LaunchOrder);
+
 public sealed record ArchiveOrderEvidence(ArchiveOrderEvidenceKind Kind, string? Provider, string? SourcePath, string Message)
 {
+    [JsonIgnore]
+    public Mo2ArchivePriority? Mo2Priority { get; init; }
+    [JsonIgnore]
+    public string? Mo2ProfilePath { get; init; }
+    [JsonIgnore]
+    public string? Mo2MappingNotice { get; init; }
+    [JsonIgnore]
+    public bool? UsesMo2ProfileMapping { get; init; }
+    [JsonIgnore]
+    public string[] ShadowedSources { get; init; } = [];
+    [JsonIgnore]
+    public string[] InactiveSources { get; init; } = [];
+    [JsonIgnore]
+    public ArchiveOrderFallback? InheritedOrder { get; init; }
+    [JsonIgnore]
+    public bool RequiresVortexRefresh { get; init; }
     public string[] SourcePaths { get; init; } = SourcePath is null ? [] : [SourcePath];
     public string[] IgnoredEntries { get; init; } = [];
     public bool PreserveInactiveArchives { get; init; }
@@ -24,6 +40,10 @@ public sealed record ArchiveOrderEvidence(ArchiveOrderEvidenceKind Kind, string?
     public string[] AbsentSources { get; init; } = [];
     public ArchiveOrderProblemLane ProblemLane { get; init; }
     public ArchiveOrderProblemLane IncompleteArchiveLane { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyOrderIssue { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RedmodOrderUnreadable { get; init; }
     [JsonIgnore]
     public bool IsRedmodOrder => ProblemLane == ArchiveOrderProblemLane.Redmod;
     [JsonIgnore]
@@ -54,21 +74,21 @@ public static class Mo2ArchiveProfileScanner
 
     public static Mo2ArchiveProfile ScanInstance(string mo2Root, string profileModlistPath, string? fingerprintCachePath = null, bool forceFingerprint = false, CancellationToken cancellationToken = default)
     {
-        Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(mo2Root);
+        Mo2InstancePaths paths = ResolveInstance(mo2Root, profileModlistPath);
         return ScanPaths(paths, paths.ModsRoot, profileModlistPath, fingerprintCachePath, forceFingerprint, ArchiveFingerprintParallelism, FileSha256.Fingerprint, cancellationToken);
     }
 
     public static Mo2ArchiveProfile ScanInstance(string mo2Root, string profileModlistPath, IReadOnlyList<Mo2ActiveProvider> activeProviders, string? fingerprintCachePath = null, bool forceFingerprint = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(activeProviders);
-        Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(mo2Root);
+        Mo2InstancePaths paths = ResolveInstance(mo2Root, profileModlistPath);
         return ScanPaths(paths, paths.ModsRoot, profileModlistPath, fingerprintCachePath, forceFingerprint, ArchiveFingerprintParallelism, FileSha256.Fingerprint, cancellationToken, activeProviders);
     }
 
     public static Mo2ArchiveProfile ScanInstance(string mo2Root, string profileModlistPath, IReadOnlyList<Mo2ActiveProvider> activeProviders, string? fingerprintCachePath, bool forceFingerprint, IProgress<ScanProgress>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(activeProviders);
-        Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(mo2Root);
+        Mo2InstancePaths paths = ResolveInstance(mo2Root, profileModlistPath);
         return ScanPaths(paths, paths.ModsRoot, profileModlistPath, fingerprintCachePath, forceFingerprint, ArchiveFingerprintParallelism, FileSha256.Fingerprint, cancellationToken, activeProviders, progress);
     }
 
@@ -76,8 +96,15 @@ public static class Mo2ArchiveProfileScanner
     {
         ArgumentNullException.ThrowIfNull(activeProviders);
         ArgumentNullException.ThrowIfNull(fingerprintFile);
-        Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(mo2Root);
+        Mo2InstancePaths paths = ResolveInstance(mo2Root, profileModlistPath);
         return ScanPaths(paths, paths.ModsRoot, profileModlistPath, fingerprintCachePath, forceFingerprint, maximumParallelism, fingerprintFile, cancellationToken, activeProviders, progress);
+    }
+
+    private static Mo2InstancePaths ResolveInstance(string mo2Root, string profileModlistPath)
+    {
+        Mo2InstancePaths paths = Mo2InstancePathResolver.Resolve(mo2Root);
+        Mo2ProfileDiscovery.RequireMembership(paths, profileModlistPath);
+        return paths;
     }
 
     private static Mo2ArchiveProfile ScanPaths(Mo2InstancePaths paths, string modsRoot, string profileModlistPath, string? fingerprintCachePath, bool forceFingerprint, int maximumParallelism, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, CancellationToken cancellationToken, IReadOnlyList<Mo2ActiveProvider>? activeProviders = null, IProgress<ScanProgress>? progress = null)
@@ -88,7 +115,8 @@ public static class Mo2ArchiveProfileScanner
         List<SourceAnalysisFailure> failures = [];
         List<ProviderArchivePaths> sources = [];
         List<(string Provider, string Directory)> providerDirectories = [("Overwrite", Path.Combine(paths.OverwriteRoot, "archive", "pc", "mod"))];
-        providerDirectories.AddRange((activeProviders ?? Mo2ProfileReader.ReadActiveProviderEntries(profileModlistPath)).Select(value => (value.Name, Path.Combine(modsRoot, value.Name, "archive", "pc", "mod"))));
+        activeProviders ??= Mo2ProfileReader.ReadActiveProviderEntries(profileModlistPath);
+        providerDirectories.AddRange(activeProviders.Select(value => (value.Name, Path.Combine(modsRoot, value.Name, "archive", "pc", "mod"))));
         if (paths.GameRoot is not null) providerDirectories.Add(("Game directory", Path.Combine(paths.GameRoot, "archive", "pc", "mod")));
         for (int index = 0; index < providerDirectories.Count; index++)
         {
@@ -135,13 +163,37 @@ public static class Mo2ArchiveProfileScanner
         Dictionary<string, Mo2Archive> effective = new(StringComparer.OrdinalIgnoreCase);
         foreach (ProviderArchives provider in providers) foreach (Mo2Archive archive in provider.Archives) effective.TryAdd(archive.ArchiveName, archive);
         Mo2Archive[] filenameOrdered = effective.Values.OrderBy(value => value.ArchiveName, StringComparer.Ordinal).ToArray();
-        string? profileOrderPath = Mo2ProfileArchiveOrder.MappingEnabled(paths.Root) ? Mo2ProfileArchiveOrder.Find(paths.Root, profileModlistPath) : null;
-        List<ProviderArchives> orderProviders = profileOrderPath is null ? providers : [new ProviderArchives("Profile archive order", Path.GetDirectoryName(profileOrderPath)!, [], profileOrderPath), new ProviderArchives("Profile archive order", Path.Combine(Path.GetDirectoryName(profileOrderPath)!, "archive-order"), []), .. providers];
-        (string[] order, ArchiveOrderEvidence evidence) = ResolveOrder(orderProviders, filenameOrdered, failures);
+        string? profileOrderPath = Mo2ProfileArchiveOrder.Find(paths.Root, profileModlistPath);
+        (string? mappingBlocked, bool mappingUnknown) = Mo2ProfileArchiveOrder.MappingStatus(paths);
+        List<OrderCandidate> orderProviders = [];
+        string[] profileOrders = profileOrderPath is null ? [] : [profileOrderPath, Path.Combine(Path.GetDirectoryName(profileOrderPath)!, "archive-order", "modlist.txt")];
+        if (mappingBlocked is null) orderProviders.AddRange(profileOrders.Select(path => new OrderCandidate("Profile archive order", path)));
+        orderProviders.AddRange(providerDirectories.Select(item => new OrderCandidate(item.Provider, Path.Combine(item.Directory, "modlist.txt"))));
+        string[] discovered = filenameOrdered.Select(archive => archive.ArchiveName).ToArray();
+        (string[] order, ArchiveOrderEvidence evidence) = ResolveOrder(orderProviders, discovered, failures);
+        string[] inactive = mappingBlocked is null ? [] : profileOrders.Where(File.Exists).ToArray();
+        if (mappingUnknown && inactive.Length > 0)
+            evidence = evidence with { Kind = ArchiveOrderEvidenceKind.Unresolved, Message = mappingBlocked!, ProblemLane = ArchiveOrderProblemLane.Legacy, MissingEntries = [], DuplicateEntries = [] };
+        bool ownsSource = !paths.EnforcesArchiveOrder && string.Equals(orderProviders[0].Path, evidence.SourcePath, StringComparison.OrdinalIgnoreCase);
+        ArchiveOrderFallback? inherited = null;
+        if (ownsSource && evidence.Kind != ArchiveOrderEvidenceKind.Unresolved)
+        {
+            (string[] inheritedOrder, ArchiveOrderEvidence inheritedEvidence) = ResolveOrder(orderProviders.Skip(1).ToArray(), discovered, null);
+            inherited = new ArchiveOrderFallback(inheritedOrder, inheritedEvidence);
+        }
         Dictionary<string, Mo2Archive> byName = filenameOrdered.ToDictionary(value => value.ArchiveName, StringComparer.OrdinalIgnoreCase);
         Mo2Archive[] ordered = order.Select(value => byName[value]).ToArray();
         if (failures.Any(value => value.Surface is "Archive enumeration" or "Archive fingerprint")) evidence = Unresolved(evidence, "At least one active legacy archive could not be fingerprinted, so the archive set is incomplete.");
-        evidence = evidence with { PreserveInactiveArchives = profileOrderPath is not null && evidence.SourcePath is not null && Mo2ProfileArchiveOrder.IsProfilePath(profileModlistPath, evidence.SourcePath) };
+        evidence = evidence with
+        {
+            Mo2ProfilePath = profileOrderPath is null ? null : Path.GetFullPath(profileModlistPath),
+            UsesMo2ProfileMapping = profileOrderPath is not null && mappingBlocked is null,
+            Mo2MappingNotice = inactive.Length > 0 || mappingUnknown ? mappingBlocked : null,
+            InactiveSources = inactive,
+            InheritedOrder = evidence.Kind == ArchiveOrderEvidenceKind.Unresolved ? null : inherited,
+            PreserveInactiveArchives = mappingBlocked is null && profileOrderPath is not null && evidence.SourcePath is not null && Mo2ProfileArchiveOrder.IsProfilePath(profileModlistPath, evidence.SourcePath),
+            Mo2Priority = DescribePriority(paths, activeProviders, providerDirectories, providers, ordered)
+        };
         if (cacheChanged && fingerprintCachePath is not null)
         {
             try
@@ -154,6 +206,38 @@ public static class Mo2ArchiveProfileScanner
             }
         }
         return new Mo2ArchiveProfile(Path.GetFileName(Path.GetDirectoryName(profileModlistPath)!), profileModlistPath, ordered, order, evidence) { Failures = failures.ToArray() };
+    }
+
+    private static Mo2ArchivePriority DescribePriority(Mo2InstancePaths paths, IReadOnlyList<Mo2ActiveProvider> active, List<(string Provider, string Directory)> directories, List<ProviderArchives> providers, Mo2Archive[] ordered)
+    {
+        var byDirectory = providers.ToLookup(provider => provider.Directory, StringComparer.OrdinalIgnoreCase);
+        var winners = ordered.ToDictionary(archive => archive.ArchiveName, StringComparer.OrdinalIgnoreCase);
+        var positions = ordered.Select((archive, index) => (archive.ArchiveName, index)).ToDictionary(pair => pair.ArchiveName, pair => pair.index, StringComparer.OrdinalIgnoreCase);
+        List<string> rows = [];
+        List<string> proposed = [];
+        List<string> launch = [];
+        int managedFiles = 0;
+        for (int index = 0; index < directories.Count; index++)
+        {
+            (string provider, string directory) = directories[index];
+            bool managed = index > 0 && index <= active.Count;
+            Mo2Archive[] members = byDirectory[directory].SelectMany(value => value.Archives).ToArray();
+            if (!managed && members.Length == 0) continue;
+            string label = managed ? $"{active[index - 1].Priority} · {provider}" : provider;
+            string[] names = members.Select(archive => winners[archive.ArchiveName] == archive ? archive.ArchiveName : $"{archive.ArchiveName} (supplied by {winners[archive.ArchiveName].Provider})").ToArray();
+            rows.Add(label + " — " + (names.Length == 0 ? "no legacy archives found" : string.Join(", ", names)));
+            proposed.AddRange(members.Where(archive => winners[archive.ArchiveName] == archive).OrderBy(archive => positions[archive.ArchiveName]).Select(archive => archive.ArchiveName));
+            if (paths.EnforcesArchiveOrder && managed && names.Length > 0)
+            {
+                managedFiles += members.Length;
+                launch.Add(provider + " — " + string.Join(", ", members.Select(archive => archive.ArchiveName)));
+            }
+        }
+        if (!paths.ReversesArchiveOrder) launch.Reverse();
+        string? prediction = !paths.EnforcesArchiveOrder ? null : managedFiles < 2
+            ? "Fewer than two managed archives were found. MO2's Cyberpunk plugin normally removes a nonempty order list during launch preparation. Verify the resulting filename order in MO2."
+            : $"MO2 prepares the list at launch ({(paths.ReversesArchiveOrder ? "highest" : "lowest")} priority first). Expected groups follow. The plugin lists managed files only, including duplicate names. Order inside each group requires verification.\n" + string.Join("\n", launch);
+        return new Mo2ArchivePriority(rows.ToArray(), proposed.ToArray(), prediction);
     }
 
     private static void DiscoverProvider(List<ProviderArchivePaths> sources, string provider, string directory, List<SourceAnalysisFailure> failures, CancellationToken cancellationToken)
@@ -191,52 +275,38 @@ public static class Mo2ArchiveProfileScanner
             IncompleteArchiveLane = ArchiveOrderProblemLane.Legacy
         };
 
-    private static (string[] Order, ArchiveOrderEvidence Evidence) ResolveOrder(IReadOnlyList<ProviderArchives> providers, Mo2Archive[] archives, List<SourceAnalysisFailure> failures)
+    private sealed record OrderCandidate(string Provider, string Path);
+
+    private static (string[] Order, ArchiveOrderEvidence Evidence) ResolveOrder(IReadOnlyList<OrderCandidate> candidates, string[] discovered, List<SourceAnalysisFailure>? failures)
     {
-        string[] discovered = archives.Select(value => value.ArchiveName).ToArray();
-        HashSet<string> discoveredSet = discovered.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        List<string> absentSources = [];
-        foreach (ProviderArchives provider in providers)
+        List<string> absent = [];
+        for (int index = 0; index < candidates.Count; index++)
         {
-            string path = provider.OrderPath ?? Path.Combine(provider.Directory, "modlist.txt");
-            if (!File.Exists(path))
-            {
-                absentSources.Add(Path.GetFullPath(path));
-                continue;
-            }
-            byte[] orderBytes;
+            OrderCandidate candidate = candidates[index];
+            string path = Path.GetFullPath(candidate.Path);
             try
             {
-                orderBytes = File.ReadAllBytes(path);
+                byte[]? bytes = (int)new FileInfo(path).Attributes == -1 ? null : LegacyArchiveOrder.Read(path);
+                if (bytes is null)
+                {
+                    absent.Add(path);
+                    continue;
+                }
+                var resolved = LegacyArchiveOrder.Resolve(discovered, candidate.Provider, path, bytes);
+                return (resolved.Order, resolved.Evidence with
+                {
+                    AbsentSources = absent.ToArray(),
+                    ShadowedSources = candidates.Skip(index + 1).Select(item => item.Path).Where(File.Exists).ToArray(),
+                    InheritedOrder = null
+                });
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                failures.Add(new SourceAnalysisFailure(provider.Provider, path, "Archive order", exception.Message));
-                return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, provider.Provider, path, "The active archive order file could not be read.") { AbsentSources = absentSources.ToArray(), ProblemLane = ArchiveOrderProblemLane.Legacy });
-            }
-            string[] order = Encoding.UTF8.GetString(orderBytes).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(value => value.Trim().TrimStart('\uFEFF')).Where(value => value.Length > 0).ToArray();
-            Dictionary<string, string> source = new(StringComparer.OrdinalIgnoreCase) { [Path.GetFullPath(path)] = Convert.ToHexStringLower(SHA256.HashData(orderBytes)) };
-            string[] ignored = order.Where(value => value.EndsWith(".archive", StringComparison.OrdinalIgnoreCase) && !discoveredSet.Contains(value)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            string[] activeOrder = order.Where(discoveredSet.Contains).ToArray();
-            string[] missing = discovered.Where(value => !activeOrder.Contains(value, StringComparer.OrdinalIgnoreCase)).ToArray();
-            string[] duplicates = activeOrder.GroupBy(value => value, StringComparer.OrdinalIgnoreCase).Where(value => value.Count() > 1).Select(value => value.Key).ToArray();
-            string[] effectiveOrder = ArchiveOrderPlanner.CreateRepairOrder(discovered, activeOrder);
-            if (duplicates.Length == 0)
-            {
-                string maintenance = ignored.Length == 0 ? string.Empty : $" {ignored.Length} inactive entr{(ignored.Length == 1 ? "y was" : "ies were")} ignored without affecting current winners: {string.Join(", ", ignored)}.";
-                string partial = missing.Length == 0 ? string.Empty : $" {missing.Length} active archive{(missing.Length == 1 ? " is" : "s are")} unlisted and load{(missing.Length == 1 ? "s" : string.Empty)} after every listed archive: {string.Join(", ", missing)}.";
-                return (effectiveOrder, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.ManagedModlist, provider.Provider, path, $"Archive winners use the active {provider.Provider} {Path.GetFileName(path)}.{partial}{maintenance}") { IgnoredEntries = ignored, MissingEntries = missing, UnlistedArchives = missing, SourceFingerprints = source, AbsentSources = absentSources.ToArray() });
-            }
-            else
-            {
-                List<string> reasons = [];
-                if (missing.Length > 0) reasons.Add($"enabled archives missing from the load-order list: {string.Join(", ", missing)}");
-                if (duplicates.Length > 0) reasons.Add($"archives listed more than once: {string.Join(", ", duplicates)}");
-                if (ignored.Length > 0) reasons.Add($"inactive entries ignored: {string.Join(", ", ignored)}");
-                return (effectiveOrder, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, provider.Provider, path, $"Archive winners cannot be determined because the active {Path.GetFileName(path)} has {string.Join("; ", reasons)}.") { IgnoredEntries = ignored, MissingEntries = missing, DuplicateEntries = duplicates, SourceFingerprints = source, AbsentSources = absentSources.ToArray(), ProblemLane = ArchiveOrderProblemLane.Legacy });
+                failures?.Add(new SourceAnalysisFailure(candidate.Provider, path, "Archive order", exception.Message));
+                return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.Unresolved, candidate.Provider, path, "The active archive order file could not be read. Close programs locking it or check file access, then scan again.") { AbsentSources = absent.ToArray(), ProblemLane = ArchiveOrderProblemLane.Legacy });
             }
         }
-        return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.FilenameFallback, null, null, "No active archive modlist.txt exists. Cyberpunk filename order is used.") { AbsentSources = absentSources.ToArray() });
+        return (discovered, new ArchiveOrderEvidence(ArchiveOrderEvidenceKind.FilenameFallback, null, null, "No active archive modlist.txt exists. Cyberpunk uses filename order.") { AbsentSources = absent.ToArray() });
     }
 
     private static FingerprintResult Fingerprint(string provider, string path, IReadOnlyDictionary<string, CachedFingerprint> persistent, bool forceFingerprint, Action<long> progress, Func<string, Action<long>?, CancellationToken, FileSha256Result> fingerprintFile, CancellationToken cancellationToken)
@@ -286,7 +356,7 @@ public static class Mo2ArchiveProfileScanner
 
     private static bool IsSha256(string? value) => value is { Length: 64 } && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
-    private sealed record ProviderArchives(string Provider, string Directory, Mo2Archive[] Archives, string? OrderPath = null);
+    private sealed record ProviderArchives(string Provider, string Directory, Mo2Archive[] Archives);
     private sealed record ProviderArchivePaths(string Provider, string Directory, string[] Paths);
     private sealed record ArchiveFingerprintWork(int SourceIndex, string Provider, string Path);
     private sealed record FingerprintResult(Mo2Archive Archive, CachedFingerprint? FreshFingerprint = null);

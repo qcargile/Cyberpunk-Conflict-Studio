@@ -274,6 +274,35 @@ public sealed class CodeFindingWitnessTests
     }
 
     [TestMethod]
+    public void WarmProfileKeepsWrapperAndReplacementSourcesWithoutInactiveOrOverloadedMethods()
+    {
+        string root = TempRoot();
+        try
+        {
+            Mo2Profile profile = new("Standard", Path.Combine(root, "profiles", "Standard", "modlist.txt"));
+            Write(root, "profiles\\Standard\\modlist.txt", "+Alpha\n+Beta\n+Gamma\n");
+            Write(root, "mods\\Alpha\\r6\\scripts\\a.reds", "@wrapMethod ( PlayerPuppet )\npublic func Value(x: Int32) -> Int32 { return 0; }");
+            Write(root, "mods\\Beta\\r6\\scripts\\b.reds", "@replaceMethod(PlayerPuppet)\npublic func Value(y: Int32) -> Int32 { return y; }");
+            Write(root, "mods\\Gamma\\r6\\scripts\\c.reds", "@if(ModuleExists(\"Missing\"))\n@wrapMethod(PlayerPuppet)\npublic func Value(x: Int32) -> Int32 { return 1; }\n@wrapMethod(PlayerPuppet)\npublic func Value(x: Float) -> Int32 { return 1; }");
+
+            ProfileScanReceipt cold = ProfileScanCoordinator.Scan(root, profile, DateTimeOffset.UtcNow);
+            ProfileScanReceipt warm = ProfileScanCoordinator.Scan(root, profile, DateTimeOffset.UtcNow);
+            Assert.AreEqual(1, warm.Metrics!.CodeCacheHits);
+            foreach (ProfileScanReceipt receipt in new[] { cold, warm })
+            {
+                ConflictWorkItem item = WorkItem(receipt, "PlayerPuppet.Value(Int32)", ConflictSurface.ScriptAndTweak);
+                Assert.AreEqual(EvidenceClassification.Review, item.Classification);
+                CodeFindingWitness witness = item.Comparisons.Single();
+                Assert.HasCount(2, witness.Participants);
+                Assert.IsTrue(witness.Participants.Select(value => value.Provider).ToHashSet().SetEquals(["Alpha", "Beta"]));
+                Assert.IsTrue(witness.Participants.All(value => value.Sources.Length == 1 && witness.OpponentsFor(value).Length == 1));
+                Assert.IsTrue(SupportCapsuleBuilder.Build(receipt, []).WorkQueue.Any(value => value.Target == item.Target));
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [TestMethod]
     public void WarmProfileScanCacheKeepsOnlyDifferingSharedStateWrites()
     {
         string root = TempRoot();

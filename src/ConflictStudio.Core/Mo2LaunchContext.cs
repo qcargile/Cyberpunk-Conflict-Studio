@@ -18,7 +18,7 @@ public static class Mo2LaunchContextResolver
         if (root is not null) return Context(root, Mo2LaunchEvidence.WorkingDirectory);
         root = InstanceRoot(Path.GetDirectoryName(Path.GetFullPath(executablePath)));
         if (root is not null) return Context(root, Mo2LaunchEvidence.ExecutableDirectory);
-        root = InstanceRoot(savedRoot);
+        root = InstanceRoot(savedRoot, false);
         return root is null ? null : Context(root, Mo2LaunchEvidence.SavedRoot);
     }
 
@@ -32,9 +32,10 @@ public static class Mo2LaunchContextResolver
     {
         if (string.IsNullOrWhiteSpace(candidate)) return null;
         string fullPath;
-        try { fullPath = Path.GetFullPath(candidate); }
+        try { fullPath = Mo2InstancePathResolver.InstanceDirectory(candidate); }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
-        DirectoryInfo? directory = new(File.Exists(fullPath) ? Path.GetDirectoryName(fullPath)! : fullPath);
+        if (File.Exists(fullPath)) return null;
+        DirectoryInfo? directory = new(fullPath);
         while (directory is not null)
         {
             if (File.Exists(Path.Combine(directory.FullName, "ModOrganizer.ini"))) return directory.FullName;

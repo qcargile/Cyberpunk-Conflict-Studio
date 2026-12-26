@@ -27,6 +27,43 @@ public sealed class Mo2ArchiveProfileScannerTests
 
             CollectionAssert.AreEqual(ExpectedOrder, archiveProfile.EffectiveOrder);
             Assert.AreEqual(ArchiveOrderEvidenceKind.FilenameFallback, archiveProfile.OrderEvidence!.Kind);
+            CollectionAssert.AreEqual(ManagedOrder, archiveProfile.OrderEvidence.Mo2Priority!.ProposedOrder);
+            Assert.AreEqual("2 · Beta — Beta.archive", archiveProfile.OrderEvidence.Mo2Priority.Providers[0]);
+            Assert.IsNull(archiveProfile.OrderEvidence.Mo2Priority.LaunchOrder);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void PriorityPreviewPreservesCustomOrderAndSeparatesPluginLaunchGroups(bool reverse)
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string mods = Path.Combine(root, "mods");
+            WriteArchive(mods, "Alpha", "Alpha.archive", "alpha");
+            WriteArchive(mods, "Alpha", "Beta.archive", "shadowed");
+            WriteArchive(mods, "Beta", "Beta.archive", "beta");
+            WriteArchive(mods, "Beta", "Gamma.archive", "gamma");
+            string list = Path.Combine(mods, "Beta", "archive", "pc", "mod", "modlist.txt");
+            const string custom = "Alpha.archive\nGamma.archive\nBeta.archive\n";
+            File.WriteAllText(list, custom);
+            File.WriteAllText(Path.Combine(root, "ModOrganizer.ini"), $"Cyberpunk%202077%20Support%20Plugin\\enforce_archive_load_order=true\nCyberpunk%202077%20Support%20Plugin\\reverse_archive_load_order={reverse}\n");
+            string profile = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "profiles", "Main")).FullName, "modlist.txt");
+            File.WriteAllText(profile, "+Beta\n+Alpha\n");
+            Mo2ArchiveProfile scan = Mo2ArchiveProfileScanner.ScanInstance(root, profile);
+            Mo2ArchivePriority priority = scan.OrderEvidence!.Mo2Priority!;
+            CollectionAssert.AreEqual(custom.Split('\n', StringSplitOptions.RemoveEmptyEntries), scan.EffectiveOrder);
+            Assert.AreEqual("Gamma.archive,Beta.archive,Alpha.archive", string.Join(',', priority.ProposedOrder));
+            StringAssert.Contains(priority.Providers[1], "Beta.archive (supplied by Beta)");
+            StringAssert.StartsWith(priority.LaunchOrder!.Split('\n')[1], reverse ? "Beta —" : "Alpha —");
+            Assert.IsNotNull(Mo2ArchiveWriteTargetResolver.Resolve(root, scan.OrderEvidence).WriteBlockedReason);
+            Assert.AreEqual(custom, File.ReadAllText(list));
         }
         finally
         {

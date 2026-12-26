@@ -9,6 +9,7 @@ public partial class MainWindow
 {
     private string _applicationDataDirectory = string.Empty;
     private readonly SemaphoreSlim _historyGate = new(1, 1);
+    private readonly SemaphoreSlim _comparisonGate = new(1, 1);
     private CancellationTokenSource? _historyCancellation;
     private ProfileScanReceipt? _previousScan;
     private ScanBaselineLoadResult? _baseline;
@@ -35,7 +36,17 @@ public partial class MainWindow
         return Path.Combine(_applicationDataDirectory, "receipts", receipt.InstallationId!, profile);
     }
 
-    private void BeginInvestigation(ProfileScanReceipt receipt, bool restoreView)
+    private void OpenScanHistoryClicked(object sender, RoutedEventArgs e)
+    {
+        Execute("open-scan-history", () =>
+        {
+            string directory = _receipt?.InstallationId is null ? Path.Combine(_applicationDataDirectory, "receipts") : HistoryDirectory(_receipt);
+            Directory.CreateDirectory(directory);
+            using var explorer = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory) { UseShellExecute = true });
+        });
+    }
+
+    private void BeginInvestigation(ProfileScanReceipt receipt)
     {
         ScanCoveragePresentation coverage = ScanCoveragePresentation.Create(receipt);
         CoverageSummaryTextBlock.Text = coverage.Summary;
@@ -53,16 +64,17 @@ public partial class MainWindow
         _baseline = null;
         _historyComparison = null;
         HistoryDataGrid.ItemsSource = null;
+        UpdateChangesSummary();
         HistorySummaryTextBlock.Text = "Reading scan history…";
         PinBaselineButton.IsEnabled = ClearBaselineButton.IsEnabled = false;
         HistoryReferenceComboBox.IsEnabled = HistoryFilterComboBox.IsEnabled = false;
         _historyCancellation?.Cancel();
         CancellationTokenSource cancellation = new();
         _historyCancellation = cancellation;
-        _historyTask = LoadInvestigationAsync(receipt, ++_historyRevision, restoreView, _viewChangeRevision, cancellation);
+        _historyTask = LoadInvestigationAsync(receipt, ++_historyRevision, cancellation);
     }
 
-    private async Task LoadInvestigationAsync(ProfileScanReceipt receipt, int revision, bool restoreView, int viewRevision, CancellationTokenSource cancellation)
+    private async Task LoadInvestigationAsync(ProfileScanReceipt receipt, int revision, CancellationTokenSource cancellation)
     {
         try
         {
@@ -70,19 +82,20 @@ public partial class MainWindow
             await _historyGate.WaitAsync(cancellation.Token);
             ProfileScanReceiptPersistenceResult result;
             ScanBaselineLoadResult baseline;
-            ProfileViewState view;
+            string storage;
             (EvidenceNote[] Notes, string? Error) notes;
             try
             {
-                (result, baseline, view, notes) = await Task.Run(() =>
+                (result, baseline, notes, storage) = await Task.Run(() =>
                 {
                     string directory = HistoryDirectory(receipt);
-                    return (ProfileScanReceiptPersistence.Save(directory, receipt, cancellationToken: cancellation.Token), new ScanBaselineStore(directory).Load(receipt), _viewStateStore.Load(receipt.ManagerKind, receipt.InstallationId!, receipt.ProfileName), ReadOpenNotes());
+                    return (ProfileScanReceiptPersistence.Save(directory, receipt, cancellationToken: cancellation.Token), new ScanBaselineStore(directory).Load(receipt), ReadOpenNotes(), StorageSummary(directory));
                 }, cancellation.Token);
             }
             finally { _historyGate.Release(); }
             if (_investigationClosed || revision != _historyRevision || !ReferenceEquals(_receipt, receipt)) return;
             _previousScan = result.PreviousReceipt;
+            HistoryStorage.Text = storage;
             _baseline = baseline;
             _historyBusy = false;
             _notes = notes.Notes;
@@ -91,11 +104,16 @@ public partial class MainWindow
             ReviewRationaleTextBox.IsEnabled = true;
             ReloadQueue(WorkQueueDataGrid.SelectedItem as ConflictWorkItem);
             HistoryReferenceComboBox.IsEnabled = HistoryFilterComboBox.IsEnabled = true;
-            if (restoreView && viewRevision == _viewChangeRevision) ApplyProfileView(view);
+            RefreshOverview();
             PinBaselineButton.IsEnabled = true;
             PinBaselineButton.Content = baseline.State == ScanBaselineState.Missing ? "Save reference scan" : "Replace reference scan";
             ClearBaselineButton.IsEnabled = baseline.State != ScanBaselineState.Missing;
             BaselineStatusTextBlock.Text = baseline.Message;
+            if (result.CleanupWarning is not null)
+            {
+                BaselineStatusTextBlock.Text += " " + result.CleanupWarning + " Open the scan history folder for details.";
+                RecordAction("receipt-history", "warning", result.CleanupWarning);
+            }
             if (result.InvalidHistory)
             {
                 string recovery = result.PreservedInvalidPath is null ? "Previous history could not be preserved and was not replaced." : "Incompatible or unreadable history was preserved as " + Path.GetFileName(result.PreservedInvalidPath) + ".";
@@ -131,6 +149,16 @@ public partial class MainWindow
         }
     }
 
+    private static string StorageSummary(string directory)
+    {
+        try
+        {
+            long bytes = new DirectoryInfo(directory).EnumerateFiles().Sum(file => file.Length);
+            return $"History folder · {FormatBytes(bytes)} including references and recovery files";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "History size unavailable"; }
+    }
+
     private void HistoryReferenceChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_restoringView || _historyBusy || _receipt is null || _investigationClosed) return;
@@ -144,21 +172,30 @@ public partial class MainWindow
         ProfileScanReceipt? previous = SelectedTag(HistoryReferenceComboBox, "previous") == "baseline" ? _baseline?.Receipt : _previousScan;
         int revision = ++_comparisonRevision;
         _historyComparison = null;
+        UpdateChangesSummary();
         HistoryDataGrid.ItemsSource = null;
         HistoryAnalysisNoticeTextBlock.Text = string.Empty;
         OpenHistoryFindingButton.IsEnabled = false;
         if (previous is null || current is null)
         {
-            HistorySummaryTextBlock.Text = SelectedTag(HistoryReferenceComboBox, "previous") == "baseline" ? "No usable reference scan is saved. Save this scan as a reference, make your changes, then scan again." : "This profile needs two scans to compare. Keep this scan, make your changes, then scan again.";
             HistoryNoticeTextBlock.Text = _baseline?.State is ScanBaselineState.Foreign or ScanBaselineState.Unreadable ? _baseline.Message : string.Empty;
+            FilterHistoryRows();
             return;
         }
         HistorySummaryTextBlock.Text = "Comparing recorded findings…";
         try
         {
-            ScanHistoryComparison comparison = await Task.Run(() => ScanHistoryComparison.Create(previous, current));
+            await _comparisonGate.WaitAsync();
+            ScanHistoryComparison comparison;
+            try
+            {
+                if (_investigationClosed || revision != _comparisonRevision || !ReferenceEquals(current, _receipt)) return;
+                comparison = await Task.Run(() => ScanHistoryComparison.Create(previous, current));
+            }
+            finally { _comparisonGate.Release(); }
             if (_investigationClosed || revision != _comparisonRevision || !ReferenceEquals(current, _receipt)) return;
             _historyComparison = comparison;
+            UpdateChangesSummary();
             HistoryAnalysisNoticeTextBlock.Text = comparison.AnalysisMayHaveChanged ? comparison.AnalysisNotice : string.Empty;
             HistoryNoticeTextBlock.Text = string.Join(Environment.NewLine, comparison.ToolVersionNotice, comparison.AnalysisNotice, comparison.CoverageNotice);
             FilterHistoryRows();
@@ -179,20 +216,80 @@ public partial class MainWindow
         ScheduleViewSave();
     }
 
+    private void RefreshCurrentHistoryScope()
+    {
+        if (!_historyBusy && _receipt is not null && SelectedTag(HistoryFilterComboBox, "Changes") == "Expired") FilterHistoryRows();
+    }
+
     private void FilterHistoryRows()
     {
-        if (_historyComparison is not { } comparison) return;
         string filter = SelectedTag(HistoryFilterComboBox, "Changes");
+        var comparison = _historyComparison;
+        if (filter == "Expired" && _receipt is not null)
+        {
+            ShowHistoryInspections(HistoryInspection.Expired(_workItems).ToArray(), "expired reviews in the current scan. Check the updated evidence before reviewing again.");
+            return;
+        }
+        if (filter == "Unlisted" && _receipt is { } current)
+        {
+            ShowHistoryInspections(HistoryInspection.Unlisted(current, comparison?.Previous).ToArray(), current.ArchiveOrderEvidence?.Kind switch
+            {
+                ArchiveOrderEvidenceKind.FilenameFallback => "unlisted archives. No explicit archive list is active.",
+                ArchiveOrderEvidenceKind.ManagedModlist => "archives omitted from the current list. Check their placement in Archive load order.",
+                _ => "recorded omissions. Check archive order and coverage before drawing conclusions."
+            });
+            return;
+        }
+        if (comparison is null)
+        {
+            HistoryDataGrid.ItemsSource = null;
+            HistorySummaryTextBlock.Text = SelectedTag(HistoryReferenceComboBox, "previous") == "baseline" ? "No usable reference scan is saved. Save this scan as a reference, make your changes, then scan again." : "This profile needs two scans to compare. Keep this scan, make your changes, then scan again.";
+            return;
+        }
+        if (filter == "Winners")
+        {
+            ShowHistoryInspections(comparison.WinnerChanges, "known winner changes for shared files or overrides. A different supplier can have identical content.");
+            return;
+        }
+        if (filter == "Providers")
+        {
+            ShowHistoryInspections(comparison.ProviderChanges, "changes to detected providers. Coverage changes can also affect this list.");
+            return;
+        }
         ScanHistoryEntry[] rows = comparison.Entries.Where(entry => filter == "All" || filter == "Changes" && entry.ChangeKind != ScanHistoryChangeKind.Unchanged || entry.ChangeKind.ToString() == filter).ToArray();
+        bool includeProviders = filter == "Changes" && comparison.ProviderChanges.Length > 0;
+        HistoryDataGrid.ItemsSource = includeProviders ? comparison.ProviderChanges.Concat<object>(rows).ToArray() : rows;
+        HistoryDataGrid.SelectedIndex = HistoryDataGrid.Items.Count > 0 ? 0 : -1;
+        HistorySummaryTextBlock.Text = (includeProviders ? $"{comparison.ProviderChanges.Length:N0} provider changes. " : "") + ScanHistoryPresentation.Describe(comparison, rows.Length);
+    }
+
+    private void ShowHistoryInspections(HistoryInspection[] rows, string description)
+    {
+        var selected = HistoryDataGrid.SelectedItem as HistoryInspection;
         HistoryDataGrid.ItemsSource = rows;
-        HistoryDataGrid.SelectedItem = rows.FirstOrDefault();
-        HistorySummaryTextBlock.Text = ScanHistoryPresentation.Describe(comparison, rows.Length);
+        HistoryDataGrid.SelectedItem = selected is null ? rows.FirstOrDefault() : rows.FirstOrDefault(row => row == selected) ?? rows.FirstOrDefault();
+        HistorySummaryTextBlock.Text = $"{rows.Length:N0} {description}";
     }
 
     private void HistorySelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (HistoryBeforeTextBox is null) return;
+        if (HistoryDataGrid.SelectedItem is HistoryInspection inspection)
+        {
+            HistoryBeforeTextBox.Text = inspection.BeforeText;
+            HistoryAfterTextBox.Text = inspection.AfterText;
+            OpenHistoryFindingButton.Content = inspection switch
+            {
+                { ResourceHash: not null } => "Inspect current file",
+                { Archive: not null } => "Show in load order",
+                { Provider: not null } => "Explore mod",
+                _ => "Open current finding"
+            };
+            OpenHistoryFindingButton.IsEnabled = inspection.ResourceHash is not null || inspection.Finding is not null || inspection.Archive is not null || inspection.Provider is not null;
+            return;
+        }
         ScanHistoryEntry? row = HistoryDataGrid.SelectedItem as ScanHistoryEntry;
+        OpenHistoryFindingButton.Content = row?.After?.ResourceHash is null ? "Open current finding" : "Inspect current file";
         if (row is null)
         {
             HistoryBeforeTextBox.Text = HistoryAfterTextBox.Text = string.Empty;
@@ -200,35 +297,47 @@ public partial class MainWindow
             return;
         }
         HistoryBeforeTextBox.Text = DescribeHistoricalFinding(row?.Before, "Not detected in the earlier scan.");
-        HistoryAfterTextBox.Text = DescribeHistoricalFinding(row?.After, "Not detected in the current scan. This does not prove it was fixed; removed mods or incomplete coverage can also change the result.");
+        HistoryAfterTextBox.Text = DescribeHistoricalFinding(row?.After, "Not detected in the current scan. This does not prove it was fixed. Removed mods or incomplete coverage can also change the result.");
         OpenHistoryFindingButton.IsEnabled = row?.CanOpenCurrent == true;
     }
 
     private static string DescribeHistoricalFinding(ConflictWorkItem? item, string missing)
-        => item is null ? missing : string.Join(Environment.NewLine, string.IsNullOrWhiteSpace(item.AnalysisLabel) ? item.ClassificationLabel : item.AnalysisLabel, item.ProviderSummary, item.Summary, item.BoundaryLabel);
+    {
+        if (item is null) return missing;
+        string label = string.IsNullOrWhiteSpace(item.AnalysisLabel) ? item.ClassificationLabel : item.AnalysisLabel;
+        if (item.ResourceHash is { } hash) label = $"File ID {hash}  ·  Winner {ScanHistoryEntry.Supplier(item)}";
+        return string.Join(Environment.NewLine, label, item.ProviderSummary, item.Summary, item.BoundaryLabel);
+    }
 
     private void OpenHistoryFindingClicked(object sender, RoutedEventArgs e)
     {
-        if (HistoryDataGrid.SelectedItem is not ScanHistoryEntry { After: { } after }) return;
-        ConflictWorkItem? current = _workItems.FirstOrDefault(item => item.Surface == after.Surface && item.Target == after.Target && item.EvidenceSha256 == after.EvidenceSha256);
-        if (current is null) { HistoryNoticeTextBlock.Text = "This finding is no longer part of the current scan. Scan again before opening it."; return; }
-        if (current.Surface == ConflictSurface.PackedResource)
+        if (_scanLocked || _archiveOperationLocked || _historyBusy || _receipt is null) return;
+        var inspection = HistoryDataGrid.SelectedItem as HistoryInspection;
+        if (inspection is { ResourceHash: { } hash })
         {
-            MainTabControl.SelectedIndex = 0;
-            ArchiveModFilterTextBox.Text = string.Empty;
-            ArchiveFileFilterTextBox.Text = current.Target;
-            ApplyArchiveTreeFilter();
+            OpenResourceDetails(hash, inspection.Archive ?? inspection.Finding?.Winner, inspection.Provider ?? inspection.Finding?.WinnerProvider);
             return;
         }
-        MainTabControl.SelectedIndex = 1;
-        QueueSearchTextBox.Text = string.Empty;
-        SelectTag(QueueViewComboBox, "All");
-        SelectTag(QueueSurfaceComboBox, current.Surface == ConflictSurface.Diagnostic ? "Diagnostic" : "All");
-        QueueProviderComboBox.SelectedIndex = 0;
-        QueueOtherProviderComboBox.SelectedIndex = 0;
-        ApplyQueueFilter();
-        WorkQueueDataGrid.SelectedItem = current;
-        WorkQueueDataGrid.ScrollIntoView(current);
+        if (inspection?.Archive is { } archive)
+        {
+            OpenArchiveResult(archive, rememberOrigin: true);
+            return;
+        }
+        if (inspection?.Provider is { } provider)
+        {
+            ShowMod(provider);
+            return;
+        }
+        var after = inspection?.Finding ?? (HistoryDataGrid.SelectedItem as ScanHistoryEntry)?.After;
+        if (after is null) return;
+        ConflictWorkItem? current = _workItems.FirstOrDefault(item => item.Surface == after.Surface && item.ResourceHash == after.ResourceHash && item.Target == after.Target && item.EvidenceSha256 == after.EvidenceSha256);
+        if (current is null) { HistoryNoticeTextBlock.Text = "This finding is no longer part of the current scan. Scan again before opening it."; return; }
+        if (current.ResourceHash is { } resource)
+        {
+            OpenResourceDetails(resource, current.Winner, current.WinnerProvider);
+            return;
+        }
+        OpenInvestigation("All", item: current);
     }
 
     private void PinBaselineClicked(object sender, RoutedEventArgs e) => _baselineWriteTask = ChangeBaselineAsync(false);
@@ -250,6 +359,9 @@ public partial class MainWindow
             });
             if (_investigationClosed || !ReferenceEquals(receipt, _receipt)) return;
             _baseline = result;
+            string storage = await Task.Run(() => StorageSummary(HistoryDirectory(receipt)));
+            if (_investigationClosed || !ReferenceEquals(receipt, _receipt)) return;
+            HistoryStorage.Text = storage;
             HistoryReferenceComboBox.IsEnabled = HistoryFilterComboBox.IsEnabled = true;
             BaselineStatusTextBlock.Text = result.Message;
             bool restoring = _restoringView;
@@ -282,6 +394,7 @@ public partial class MainWindow
         _historyBusy = false;
         if (HistoryDataGrid is null) return;
         HistoryDataGrid.ItemsSource = null;
+        HistoryStorage.Text = string.Empty;
         PinBaselineButton.IsEnabled = ClearBaselineButton.IsEnabled = OpenHistoryFindingButton.IsEnabled = false;
         HistoryReferenceComboBox.IsEnabled = HistoryFilterComboBox.IsEnabled = false;
         HistorySummaryTextBlock.Text = "Scan before changing mods, then scan again to compare the findings.";

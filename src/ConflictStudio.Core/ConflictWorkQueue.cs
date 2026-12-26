@@ -32,6 +32,10 @@ public sealed record ConflictWorkItem(
 {
     public string[] RelatedTargets { get; init; } = [];
     [JsonIgnore]
+    public ulong? ResourceHash { get; init; }
+    [JsonIgnore]
+    public string? WinnerProvider { get; init; }
+    [JsonIgnore]
     public string FilesSummary { get; init; } = "Not recorded";
     [JsonIgnore]
     public string FilesDetails { get; init; } = "No source file was recorded for this item.";
@@ -132,6 +136,53 @@ public sealed record ConflictWorkItem(
     });
 }
 
+public static class ArchiveOrderRecovery
+{
+    public static string Instruction(ArchiveOrderEvidence evidence, ModManagerKind manager)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        if (evidence.IsRepairableLegacyOrder) return "Review the repair draft before saving. Nothing has been written yet.";
+        if (evidence.Kind != ArchiveOrderEvidenceKind.Unresolved)
+        {
+            if (evidence.UnlistedArchives.Length > 0)
+            {
+                string cleanup = evidence.IgnoredEntries.Length > 0 && !evidence.PreserveInactiveArchives ? " Saving also removes inactive entries. Check the details first." : string.Empty;
+                return "These archives are shown after your saved archives. Your existing order is preserved. Find them to choose their positions, then review and apply when ready." + cleanup;
+            }
+            if (evidence.IgnoredEntries.Length > 0 && !evidence.PreserveInactiveArchives) return "Inactive entries do not affect the current results. Review the proposed load order cleanup before applying it.";
+            return evidence.Kind == ArchiveOrderEvidenceKind.FilenameFallback
+                ? "No active modlist.txt. Keep filename order or preview a custom order."
+                : "Your current archive order is shown below. Scanning does not save load-order changes.";
+        }
+
+        string? action = evidence.LegacyOrderIssue;
+        if (evidence.IncompleteArchiveLane != ArchiveOrderProblemLane.None)
+        {
+            const string input = "Fix the named unreadable or missing archive input, then rescan.";
+            action = action is null ? input : $"{action} {input}";
+        }
+        else if (evidence.ProblemLane is ArchiveOrderProblemLane.Legacy or ArchiveOrderProblemLane.Combined)
+            action ??= evidence.Message;
+
+        if (evidence.RedmodOrderUnreadable)
+        {
+            const string access = "Restore access to MO_REDmod_load_order.txt, then scan again.";
+            return action is null ? access : $"{action} {access}";
+        }
+        bool deployment = evidence.ProblemLane is ArchiveOrderProblemLane.Redmod or ArchiveOrderProblemLane.Combined
+            && evidence.IncompleteArchiveLane is not (ArchiveOrderProblemLane.Redmod or ArchiveOrderProblemLane.Combined);
+        if (!deployment) return action ?? "Run the profile scan again. If this remains, copy the support report.";
+        string step = manager switch
+        {
+            ModManagerKind.Vortex when action is not null => "For REDmods, deploy the active Vortex profile, then re-check conflicts.",
+            ModManagerKind.Vortex => "Deploy the active Vortex profile, then re-check conflicts.",
+            ModManagerKind.Manual => "Deploy REDmods with REDlauncher or REDmod, then re-check conflicts.",
+            _ => "Re-deploy REDmods from this active MO2 profile, then re-check conflicts."
+        };
+        return action is null ? step : $"{action} {step}";
+    }
+}
+
 public static class ConflictWorkQueueBuilder
 {
     public static ConflictWorkItem[] Build(ProfileScanReceipt receipt, IReadOnlyList<EvidenceDecision> decisions, IReadOnlyList<EvidenceNote>? notes = null)
@@ -160,8 +211,8 @@ public static class ConflictWorkQueueBuilder
                 EvidenceClassification.EffectiveOverwrite => PackedSummary(conflict),
                 _ => "The packed provider chain is incomplete, so no winner is claimed."
             };
-            string action = classification == EvidenceClassification.Redundant ? "No action is needed." : classification == EvidenceClassification.Unresolved ? "Resolve the named archive diagnostic, then rescan." : "Open Archives → Archive conflicts to see every selected and shadowed file. If the selected owner is wrong, change archive load order and preview the exact ownership delta.";
-            Add(items, receipt, decisions, ConflictSurface.PackedResource, conflict.DisplayName, classification, summary, action, classification == EvidenceClassification.Unresolved ? null : conflict.EngineWinnerArchive, providers, conflict.Providers.Select(value => $"{value.ArchiveName}|{PayloadIdentity(value)}|{value.ResourcePath}|{value.Provider}").ToArray());
+            string action = classification == EvidenceClassification.Redundant ? "No action is needed." : classification == EvidenceClassification.Unresolved ? "Resolve the named archive diagnostic, then rescan." : "Open Archive order to inspect files and overrides. Preview a different order to see which files would change.";
+            Add(items, receipt, decisions, ConflictSurface.PackedResource, conflict.DisplayName, classification, summary, action, classification == EvidenceClassification.Unresolved ? null : conflict.EngineWinnerArchive, providers, conflict.Providers.Select(value => $"{value.ArchiveName}|{PayloadIdentity(value)}|{value.ResourcePath}|{value.Provider}").ToArray(), packed: conflict);
         }
         foreach (IGrouping<string, VirtualFileShadow> group in receipt.VirtualFileShadows.GroupBy(value => value.Relation + "|" + value.WinnerProvider + "|" + string.Join("|", value.Providers.Select(provider => provider.Provider)), StringComparer.OrdinalIgnoreCase))
         {
@@ -217,20 +268,22 @@ public static class ConflictWorkQueueBuilder
         {
             int affected = receipt.ResourceConflicts.Count(value => value.Kind == ResourceConflictKind.Unresolved);
             bool incompleteArchives = unresolvedOrder.IncompleteArchiveLane != ArchiveOrderProblemLane.None;
-            string action = incompleteArchives
-                ? "Fix the named unreadable or missing archive input, then rescan."
-                : receipt.ManagerKind == ModManagerKind.Vortex
-                    ? unresolvedOrder.ProblemLane switch { ArchiveOrderProblemLane.Redmod => "Deploy the active Vortex profile so the enabled REDmod set and order match, then rescan.", ArchiveOrderProblemLane.Combined => "Repair the named legacy archive order entries, deploy the active Vortex profile, then rescan.", _ => "In Archives, add every named active archive once to the legacy load order, then rescan." }
-                    : unresolvedOrder.ProblemLane switch { ArchiveOrderProblemLane.Redmod => "Re-deploy REDmods from the active MO2 profile so the enabled REDmod set and order match, then rescan.", ArchiveOrderProblemLane.Combined => "Repair the named legacy archive order entries and re-deploy REDmods from the active MO2 profile, then rescan.", _ => "In Archives, add every named active archive once to the legacy load order, then rescan." };
-            string problem = incompleteArchives ? "incomplete archive scan input" : "one order problem";
+            string action = ArchiveOrderRecovery.Instruction(unresolvedOrder, receipt.ManagerKind);
+            string problem = incompleteArchives ? "incomplete archive scan input" : unresolvedOrder.ProblemLane == ArchiveOrderProblemLane.Combined ? "two order problems" : "one order problem";
             Add(items, receipt, decisions, ConflictSurface.Diagnostic, "Archive load order", EvidenceClassification.Unresolved, $"{unresolvedOrder.Message} {affected} packed resource{(affected == 1 ? string.Empty : "s")} are waiting on {problem}.", action, null, unresolvedOrder.Provider is null ? ["Archive order"] : [unresolvedOrder.Provider], [unresolvedOrder.Message, .. unresolvedOrder.MissingEntries, .. unresolvedOrder.DuplicateEntries]);
         }
         else if (receipt.ArchiveOrderEvidence is { IgnoredEntries.Length: > 0, PreserveInactiveArchives: false } maintainedOrder)
         {
-            Add(items, receipt, decisions, ConflictSurface.Diagnostic, "Archive order maintenance", EvidenceClassification.Review, maintainedOrder.Message, "Open Archives → Load order and apply the current order when you want to remove the inactive lines from modlist.txt.", null, maintainedOrder.Provider is null ? ["Archive order"] : [maintainedOrder.Provider], [maintainedOrder.Message, .. maintainedOrder.IgnoredEntries]);
+            Add(items, receipt, decisions, ConflictSurface.Diagnostic, "Archive order maintenance", EvidenceClassification.Review, maintainedOrder.Message, ArchiveOrderRecovery.Instruction(maintainedOrder, receipt.ManagerKind), null, maintainedOrder.Provider is null ? ["Archive order"] : [maintainedOrder.Provider], [maintainedOrder.Message, .. maintainedOrder.IgnoredEntries]);
         }
         foreach (RdarArchiveWarning warning in receipt.ArchiveWarnings ?? []) Add(items, receipt, decisions, ConflictSurface.Diagnostic, warning.ArchiveName + " path metadata", EvidenceClassification.Unresolved, warning.Message, "Files in this archive can still be compared by their IDs, but some names could not be read. Verify the game files if the error names a missing game library. If it names the archive, share the report with the mod author.", null, [warning.Provider], [warning.ArchiveName, warning.Message]);
-        if (receipt.ResourcePathIndexEvidence is { State: not ResourcePathIndexState.Resolved } pathEvidence) Add(items, receipt, decisions, ConflictSurface.Diagnostic, "Global resource path index", EvidenceClassification.Unresolved, pathEvidence.Message, "Some file names could not be read. Check the named missing or unreadable files, repair the CET or game installation as appropriate, then scan again. Share the report if you need help.", null, pathEvidence.Provider is null ? ["Resource path resolver"] : [pathEvidence.Provider], [pathEvidence.State.ToString(), pathEvidence.Message]);
+        if (receipt.ResourcePathIndexEvidence is { State: not ResourcePathIndexState.Resolved } pathEvidence)
+        {
+            string next = pathEvidence.State == ResourcePathIndexState.Unavailable
+                ? "Studio can compare packed files by hash. To see more filenames, make the usedhashes.kark index available and scan again."
+                : "Some file names could not be read. Check the file named in the evidence and scan again.";
+            Add(items, receipt, decisions, ConflictSurface.Diagnostic, "Global resource path index", EvidenceClassification.Unresolved, pathEvidence.Message, next, null, pathEvidence.Provider is null ? ["Resource path resolver"] : [pathEvidence.Provider], [pathEvidence.State.ToString(), pathEvidence.Message]);
+        }
         return items.Select(value => WithReviewContext(receipt, reviewContext[(value.Surface, value.Target)], noteContext[(value.Surface, value.Target)], value)).OrderBy(value => StateOrder(value.State)).ThenBy(value => value.Classification == EvidenceClassification.Unresolved ? 0 : 1).ThenBy(value => value.Surface).ThenBy(value => value.Target, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
@@ -245,7 +298,7 @@ public static class ConflictWorkQueueBuilder
         _ => 3
     };
 
-    private static void Add(List<ConflictWorkItem> items, ProfileScanReceipt receipt, IReadOnlyList<EvidenceDecision> decisions, ConflictSurface surface, string target, EvidenceClassification classification, string summary, string action, string? winner, string[] providers, string[] evidence, string[]? relatedTargets = null, string? resultOverride = null, string? proofOverride = null, string? meaningOverride = null, string? boundaryOverride = null, IEnumerable<(string Provider, string FilePath)>? sourceFiles = null, Func<string, CodeFindingWitness[]>? comparisonFactory = null)
+    private static void Add(List<ConflictWorkItem> items, ProfileScanReceipt receipt, IReadOnlyList<EvidenceDecision> decisions, ConflictSurface surface, string target, EvidenceClassification classification, string summary, string action, string? winner, string[] providers, string[] evidence, string[]? relatedTargets = null, string? resultOverride = null, string? proofOverride = null, string? meaningOverride = null, string? boundaryOverride = null, IEnumerable<(string Provider, string FilePath)>? sourceFiles = null, Func<string, CodeFindingWitness[]>? comparisonFactory = null, ResourceConflict? packed = null)
     {
         string hash = Hash(surface, target, classification, winner, providers, evidence);
         EvidenceDecision? decision = classification == EvidenceClassification.Unresolved || receipt.InstallationId is null ? null : decisions.Where(value => value.Target == target && value.Providers.SequenceEqual(providers, StringComparer.OrdinalIgnoreCase)).FirstOrDefault(value => EvidenceDecisionStore.Evaluate(value, receipt.InstallationId, receipt.ProfileName, surface, hash) == EvidenceDecisionState.Resolved);
@@ -257,6 +310,8 @@ public static class ConflictWorkQueueBuilder
             .OrderBy(value => value.Provider, StringComparer.OrdinalIgnoreCase).ThenBy(value => value.FilePath, StringComparer.OrdinalIgnoreCase).ToArray();
         items.Add(new ConflictWorkItem(surface, target, effectiveClassification, state, summary, action, winner, providers, hash, reviewed ? decision!.Rationale : null, resultOverride, proofOverride, meaningOverride, boundaryOverride)
         {
+            ResourceHash = packed?.ResourceHash,
+            WinnerProvider = packed?.Providers.FirstOrDefault(value => string.Equals(value.ArchiveName, winner, StringComparison.OrdinalIgnoreCase))?.Provider,
             AnalysisLabel = AnalysisLabel(classification, resultOverride, providers.Length),
             RelatedTargets = relatedTargets ?? [target],
             Comparisons = comparisonFactory?.Invoke(hash) ?? [],
@@ -409,6 +464,11 @@ public static class ConflictWorkQueueBuilder
             string summary = string.Join(" ", flows.Where(value => value.Kind == RedScriptFlowKind.Add).Select(value => $"{value.Provider} adds this piece of code ({value.FilePath}:{value.Line})."));
             return (summary, "Check for RedScript errors when starting this profile. If an error is reported or you are unsure, share this report with the mod author before changing any files.");
         }
+        if (classification == EvidenceClassification.Review && RedScriptFlowEvidenceAnalyzer.NeedsWrapperReview(flows))
+        {
+            string summary = string.Join(" ", flows.Select(flow => $"{flow.Provider} {flow.WrapperDescription} ({flow.FilePath}:{flow.Line})."));
+            return (summary, "Compare the method bodies and check which conditions apply before changing either mod.");
+        }
         if (flows.Any(value => value.Kind == RedScriptFlowKind.Add) && callbacks.Any(value => value.Kind == LuaCallbackEvidenceKind.Override))
         {
             string summary = string.Join(" ", flows.Select(value => $"{value.Provider} adds this piece of code ({value.FilePath}:{value.Line}).")) + " " + string.Join(" ", callbacks.Where(value => value.Kind == LuaCallbackEvidenceKind.Override).Select(value => $"{string.Join(", ", value.Copies.Select(copy => copy.Provider))} registers a CET override ({string.Join(", ", value.Copies.Select(copy => copy.FilePath))}:{value.Line})."));
@@ -532,6 +592,9 @@ public static class ConflictWorkQueueBuilder
         }
         RedScriptFlowEvidence[] flows = interactions.Flows(finding.Target);
         LuaCallbackEvidence[] callbacks = interactions.Callbacks(finding.Target);
+        if (classification == EvidenceClassification.Review && RedScriptFlowEvidenceAnalyzer.NeedsWrapperReview(flows))
+            return ("Needs review · RedScript wrappers", "Multiple implementations share this method",
+                "A wrapper can affect another mod's calls or the final return value.", "The scan cannot establish runtime order, active branches or gameplay impact.");
         if (classification == EvidenceClassification.Review && flows.Any(value => value.Kind == RedScriptFlowKind.Add) && callbacks.Any(value => value.Kind == LuaCallbackEvidenceKind.Override && value.Continuation == LuaContinuationEvidence.Missing))
             return ("Review: extension replaces an added method", "The CET override contains no forwarding call to the added implementation", "One provider can replace a method supplied by another.", "This does not prove a gameplay failure or that the replacement is unwanted.");
         if (classification == EvidenceClassification.Informational && flows.Any(value => value.Kind == RedScriptFlowKind.Add) && callbacks.Any(value => value.Kind == LuaCallbackEvidenceKind.Override))
@@ -585,6 +648,7 @@ public static class ConflictWorkQueueBuilder
         }
         if (finding.TweakRuntimeEvidence?.CompetingValues().Any() == true) return EvidenceClassification.CompetingDeclaration;
         if (finding.Kind == InteractionFindingKind.Informational) return EvidenceClassification.Informational;
+        if (finding.Kind == InteractionFindingKind.Review && RedScriptFlowEvidenceAnalyzer.NeedsWrapperReview(interactions.Flows(finding.Target))) return EvidenceClassification.Review;
         TweakOverlap? tweak = interactions.Tweak(finding.Target);
         if (tweak is not null) return tweak.Kind == TweakOverlapKind.BaseRecordDependency ? EvidenceClassification.Informational
             : tweak.Kind is TweakOverlapKind.ScalarOverwrite or TweakOverlapKind.OpposingMutation || HasCompetingWholeArrayReplacements(tweak) ? EvidenceClassification.CompetingDeclaration

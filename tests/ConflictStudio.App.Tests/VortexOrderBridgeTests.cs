@@ -10,7 +10,178 @@ namespace ConflictStudio.App.Tests;
 public sealed class VortexOrderBridgeTests
 {
     [TestMethod]
-    public void SchemaTwoExchangeRenewsItsLeaseThroughTwoSlowActualArchivePasses()
+    public void BridgeBindsPresenceAndBytesAcrossCreationRemovalAndUndo()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        string harness = Path.Combine(root, "exchange.cjs");
+        string contextPath = Path.Combine(root, "context.json");
+        string order = Path.Combine(root, "archive", "pc", "mod", "modlist.txt");
+        Process? host = null;
+        try
+        {
+            File.WriteAllText(harness, """
+                const fs = require("node:fs");
+                const path = require("node:path");
+                const bridge = require(process.argv[2]);
+                const root = __dirname;
+                const archive = path.join(root, "archive", "pc", "mod");
+                fs.mkdirSync(archive, { recursive: true });
+                for (const name of ["a.archive", "Z.archive", "10.archive", "2.archive"]) fs.writeFileSync(path.join(archive, name), name);
+                const read = name => { try { return JSON.parse(fs.readFileSync(path.join(root, name))); } catch { return null; } };
+                const write = (name, value) => {
+                  const target = path.join(root, name);
+                  fs.writeFileSync(target + ".tmp", JSON.stringify(value));
+                  fs.renameSync(target + ".tmp", target);
+                };
+                const refresh = () => {
+                  const context = bridge.createContext({
+                    profileId: "p", profileName: "Mixed", gameRoot: root, stagingRoot: root, providers: [],
+                    deploymentFresh: true, deployedWinners: {}, deploymentInventoryComplete: true,
+                    capturedAtUtc: new Date().toISOString(), ...bridge.readArchiveOrder(archive)
+                  });
+                  write("context.json", context);
+                  return context;
+                };
+                (async () => {
+                  refresh();
+                  let previous;
+                  for (let i = 0; i < 7; i++) {
+                    let request;
+                    while (!(request = read("order-request.json")) || request.requestId === previous)
+                      await new Promise(resolve => setTimeout(resolve, 10));
+                    previous = request.requestId;
+                    if (request.schemaVersion !== 3) throw new Error("An older extension could accept this order request.");
+                    const context = refresh();
+                    const session = bridge.createOrderSession(request, () => read("order-request.json"), () => read("order-lease.json"), value => write("order-progress.json", value));
+                    session.progress(true);
+                    try {
+                      const result = await bridge.applyOrderRequest(request, context, new Date(), session);
+                      await bridge.completeOrder(result, context, refresh, value => { session.authorize(); write("order-response.json", value); });
+                    } catch (error) {
+                      write("order-response.json", {schemaVersion: 2, requestId: request.requestId, applied: false, message: error.message, completedAtUtc: new Date().toISOString()});
+                    }
+                  }
+                })().catch(error => { console.error(error.stack); process.exitCode = 1; });
+                """);
+            host = StartNode(harness, Path.Combine(RepositoryRoot(), "integrations", "vortex", "bridge.js"), null, out StringBuilder error);
+            Assert.IsTrue(SpinWait.SpinUntil(() => File.Exists(contextPath) || host.HasExited, 10000), error.ToString());
+            VortexManagerContext initial = VortexManagerContextStore.Read(contextPath);
+            Mo2ArchiveProfile profile = VortexArchiveProfileScanner.Scan(initial);
+            Assert.AreEqual("10.archive,2.archive,Z.archive,a.archive", string.Join(',', initial.ArchiveOrder));
+            CollectionAssert.AreEqual(initial.ArchiveOrder, profile.EffectiveOrder);
+            Assert.AreEqual(ArchiveOrderEvidenceKind.FilenameFallback, profile.OrderEvidence!.Kind);
+            CollectionAssert.Contains(profile.OrderEvidence.AbsentSources, order);
+            Assert.IsFalse(File.Exists(order));
+            Assert.Throws<ProfileInputChangedException>(() => ProfileScanCoordinator.ScanVortex(contextPath, DateTimeOffset.UtcNow, null, () => File.WriteAllText(order, "a.archive\n"), CancellationToken.None));
+            Assert.IsTrue(VortexArchiveProfileScanner.Scan(initial).OrderEvidence!.RequiresVortexRefresh);
+            File.Delete(order);
+            VortexOrderBridgeStore store = new(root);
+            VortexArchiveOrderWriter Writer(VortexManagerContext context) => new(context, request => store.Exchange(request, TimeSpan.FromSeconds(6)), () => DateTimeOffset.UtcNow, () => []);
+            var creator = Writer(initial);
+            var observation = ManagedArchiveOrderObserver.Observe(profile, VortexArchiveWriteTargetResolver.Resolve(contextPath, initial));
+            var created = creator.Apply(ArchiveOrderPlanner.CreatePreview(observation, profile.EffectiveOrder), observation.Archives);
+            Assert.IsFalse(created.TargetPreviouslyExisted);
+            byte[] createdBytes = File.ReadAllBytes(order);
+            VortexManagerContext listed = VortexManagerContextStore.Read(contextPath);
+            Assert.AreEqual(created.WrittenSha256, listed.ArchiveOrderSha256);
+            File.WriteAllText(order, "Z.archive\n");
+            Assert.IsTrue(VortexArchiveProfileScanner.Scan(listed).OrderEvidence!.RequiresVortexRefresh);
+            File.Delete(order);
+            Assert.IsTrue(VortexArchiveProfileScanner.Scan(listed).OrderEvidence!.RequiresVortexRefresh);
+            File.WriteAllBytes(order, createdBytes);
+            var listedProfile = VortexArchiveProfileScanner.Scan(listed);
+            Assert.AreEqual(ArchiveOrderEvidenceKind.ManagedModlist, listedProfile.OrderEvidence!.Kind);
+            var listedObservation = ManagedArchiveOrderObserver.Observe(listedProfile, VortexArchiveWriteTargetResolver.Resolve(contextPath, listed));
+            var editor = Writer(listed);
+            var changed = editor.Apply(ArchiveOrderPlanner.CreatePreview(listedObservation, listedProfile.EffectiveOrder.Reverse().ToArray()), listedObservation.Archives);
+            Assert.AreNotEqual(created.WrittenSha256, changed.WrittenSha256);
+            editor.RestorePrevious(changed, order);
+            CollectionAssert.AreEqual(createdBytes, File.ReadAllBytes(order));
+            var remover = Writer(listed);
+            var preview = ArchiveOrderPlanner.CreatePreview(listedObservation, listedProfile.OrderEvidence.InheritedOrder!.Order) with { RemoveOverride = true };
+            var removed = remover.Apply(preview, listedObservation.Archives);
+            Assert.IsTrue(removed.RemovedOverride);
+            Assert.IsFalse(File.Exists(order));
+            Assert.IsNull(VortexManagerContextStore.Read(contextPath).ArchiveOrderSha256);
+            File.WriteAllText(removed.BackupPath!, "different");
+            StringAssert.Contains(Assert.Throws<ArchiveOrderException>(() => remover.RestorePrevious(removed, order)).Message, "backup changed");
+            Assert.IsFalse(File.Exists(order));
+            File.WriteAllBytes(removed.BackupPath!, createdBytes);
+            remover.RestorePrevious(removed, order);
+            CollectionAssert.AreEqual(createdBytes, File.ReadAllBytes(order));
+            creator.RestorePrevious(created, order);
+            Assert.IsFalse(File.Exists(order));
+            Assert.IsTrue(host.WaitForExit(10000), error.ToString());
+            host.WaitForExit();
+            Assert.AreEqual(0, host.ExitCode, error.ToString());
+        }
+        finally
+        {
+            if (host is not null)
+            {
+                if (!host.HasExited) host.Kill(true);
+                host.WaitForExit();
+                host.Dispose();
+            }
+            Directory.Delete(root, true);
+        }
+    }
+
+    [TestMethod]
+    public void BridgeUnicodeContextSurvivesScanAndPreviewButRejectsEdits()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string harness = Path.Combine(root, "refresh.cjs");
+            string path = Path.Combine(root, "context.json");
+            File.WriteAllText(harness, """
+                const bridge = require(process.argv[2]);
+                const path = require("node:path");
+                const fs = require("node:fs");
+                const gameRoot = path.join(__dirname, "夜🌃");
+                const stagingRoot = path.join(__dirname, "V\u3000Mods");
+                const archive = path.join(gameRoot, "archive", "pc", "mod");
+                fs.mkdirSync(archive, { recursive: true });
+                const providers = ["b", "a"].map((id, index) => {
+                  const rootPath = path.join(stagingRoot, id);
+                  fs.mkdirSync(rootPath, { recursive: true });
+                  fs.writeFileSync(path.join(archive, id + ".archive"), id);
+                  return { id, name: "同\u00a0名", rootPath, order: 1 - index };
+                });
+                const list = "\ufeffb.archive\ra.archive\r";
+                fs.writeFileSync(path.join(archive, "modlist.txt"), list);
+                const order = bridge.readArchiveOrder(archive);
+                if (order.archiveOrder.join() !== "b.archive,a.archive" || order.archiveOrderSha256 !== bridge.sha(Buffer.from(list))) throw new Error("The exported entries and file identity disagree.");
+                const context = bridge.createContext({
+                  profileId: "main", profileName: "V 🌃\u000b\\u1234", capturedAtUtc: new Date().toISOString(),
+                  gameRoot, stagingRoot, providers, deployedWinners: {}, deploymentFresh: true, deploymentInventoryComplete: true, ...order
+                });
+                fs.writeFileSync(path.join(__dirname, "context.json"), JSON.stringify(context, null, 2));
+                """);
+            using Process host = StartNode(harness, Path.Combine(RepositoryRoot(), "integrations", "vortex", "bridge.js"), null, out StringBuilder error);
+            if (!host.WaitForExit(15000)) { host.Kill(true); Assert.Fail("Vortex fixture timed out."); }
+            host.WaitForExit();
+            Assert.AreEqual(0, host.ExitCode, error.ToString());
+            VortexManagerContext context = VortexManagerContextStore.Read(path);
+            Assert.AreEqual("同\u00a0名 [a]", context.Providers[0].Name);
+            ProfileScanReceipt receipt = ProfileScanCoordinator.ScanVortex(path, DateTimeOffset.UtcNow, null, CancellationToken.None);
+            Assert.IsTrue(receipt.DeploymentFresh);
+            CollectionAssert.AreEqual(context.ArchiveOrder, receipt.EditableArchiveOrder!);
+            Mo2ArchiveProfile profile = new(receipt.ProfileName, path, receipt.EditableArchiveInventory!, receipt.EditableArchiveOrder!, receipt.EditableArchiveOrderEvidence);
+            ArchiveOrderObservation observation = ManagedArchiveOrderObserver.Observe(profile, VortexArchiveWriteTargetResolver.Resolve(path, context));
+            Assert.AreEqual(2, ArchiveOrderPlanner.CreatePreview(observation, ["a.archive", "b.archive"]).ChangedArchives.Length);
+            File.WriteAllText(path, File.ReadAllText(path).Replace("V 🌃", "V changed", StringComparison.Ordinal));
+            Assert.Throws<InvalidDataException>(() => VortexManagerContextStore.Read(path));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [TestMethod]
+    public void SchemaThreeExchangeRenewsItsLeaseThroughTwoSlowActualArchivePasses()
     {
         string root = Path.Combine(Path.GetTempPath(), "conflict-studio-vortex-exchange-" + Guid.NewGuid().ToString("N"));
         string archive = Path.Combine(root, "archive", "pc", "mod");
@@ -54,7 +225,7 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 10));
                 new("Beta.archive", new FileInfo(beta).Length, Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(beta))))
             ];
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            VortexOrderRequest request = new(2, Guid.NewGuid().ToString("N"), Convert.ToHexStringLower(SHA256.HashData(Guid.NewGuid().ToByteArray())), "profile", now, now.AddSeconds(60), Convert.ToHexStringLower(SHA256.HashData(original)), inventory, ["Beta.archive", "Alpha.archive"]);
+            VortexOrderRequest request = new(3, Guid.NewGuid().ToString("N"), Convert.ToHexStringLower(SHA256.HashData(Guid.NewGuid().ToByteArray())), "profile", now, now.AddSeconds(60), Convert.ToHexStringLower(SHA256.HashData(original)), inventory, ["Beta.archive", "Alpha.archive"]);
             string bridge = Path.Combine(RepositoryRoot(), "integrations", "vortex", "bridge.js");
             host = StartNode(harness, bridge, root, out StringBuilder error);
             Stopwatch elapsed = Stopwatch.StartNew();
@@ -115,14 +286,14 @@ for (const kind of Object.keys(expected)) {
   const original = Buffer.from("Alpha.archive\r\nBeta.archive\r\n");
   const setup = makeProfile(original);
   let time = 0;
-  const request = orderRequest(setup, id("a"), kind === "legacy" ? 1 : 2, ["Beta.archive", "Alpha.archive"], iso(60000));
+  const request = orderRequest(setup, id("a"), kind === "legacy" ? 1 : 3, ["Beta.archive", "Alpha.archive"], iso(60000));
   let pending = request;
   let lease = { schemaVersion: 2, requestId: request.requestId, expiresAtUtc: iso(59000) };
   let revision = 0;
   let gameRunning = false;
   let current = setup.context;
   let yields = 0;
-  const session = request.schemaVersion === 2 ? bridge.createOrderSession(request, () => pending, () => lease, value => { if (!["missing", "expired", "wrong"].includes(kind)) lease = { schemaVersion: 2, requestId: value.requestId, expiresAtUtc: iso(time + 59000) }; }, () => new Date(time)) : null;
+  const session = request.schemaVersion === 3 ? bridge.createOrderSession(request, () => pending, () => lease, value => { if (!["missing", "expired", "wrong"].includes(kind)) lease = { schemaVersion: 2, requestId: value.requestId, expiresAtUtc: iso(time + 59000) }; }, () => new Date(time)) : null;
   const options = {
     yieldEveryBytes: 1024 * 1024,
     progress: session && session.progress,
@@ -198,7 +369,7 @@ assert.equal(messages.length, 4);
 assert.deepEqual(messages.map(value => value.sequence), [1, 2, 3, 4]);
 const original = Buffer.from("Alpha.archive\r\nBeta.archive\r\n");
 const setup = makeProfile(original);
-const apply = orderRequest(setup, id("b"), 2, ["Beta.archive", "Alpha.archive"], iso(60000));
+const apply = orderRequest(setup, id("b"), 3, ["Beta.archive", "Alpha.archive"], iso(60000));
 let pending = apply;
 let lease = { schemaVersion: 2, requestId: apply.requestId, expiresAtUtc: iso(59000) };
 const completionSession = bridge.createOrderSession(apply, () => pending, () => lease, value => { lease = { schemaVersion: 2, requestId: value.requestId, expiresAtUtc: iso(59000) }; }, () => new Date(0));
@@ -208,6 +379,62 @@ assert.equal(readOrder(setup), original.toString("utf8"));
 """);
 
         AssertNode(script);
+    }
+
+    [TestMethod]
+    public void UnreadableVortexOrderSurvivesExportAndBlocksChanges()
+    {
+        string harness = WriteHarness("unreadable", """
+const setup = makeProfile(Buffer.from("Alpha.archive\nBeta.archive\n"));
+const request = orderRequest(setup, id("b"), 2, ["Beta.archive", "Alpha.archive"], iso(60000));
+fs.unlinkSync(setup.orderPath);
+fs.mkdirSync(setup.orderPath);
+const context = bridge.createContext({ ...setup.context, capturedAtUtc: new Date().toISOString(), heartbeatAtUtc: new Date().toISOString(), ...bridge.readArchiveOrder(setup.archive) });
+assert.equal(context.archiveOrderUnavailable, true);
+request.contextId = context.contextId;
+await assert.rejects(bridge.applyOrderRequest(request, context, new Date(0)), /could not read/i);
+fs.rmdirSync(setup.orderPath);
+fs.writeFileSync(path.join(__dirname, "context.json"), JSON.stringify(context));
+""");
+        string root = Path.GetDirectoryName(harness)!;
+        try
+        {
+            using Process host = StartNode(harness, Path.Combine(RepositoryRoot(), "integrations", "vortex", "bridge.js"), null, out StringBuilder error);
+            if (!host.WaitForExit(15000)) { host.Kill(true); Assert.Fail("Vortex fixture timed out."); }
+            host.WaitForExit();
+            Assert.AreEqual(0, host.ExitCode, error.ToString());
+            string path = Path.Combine(root, "context.json");
+            Assert.IsTrue(VortexManagerContextStore.Read(path).ArchiveOrderUnavailable);
+            ProfileScanReceipt receipt = ProfileScanCoordinator.ScanVortex(path, DateTimeOffset.UtcNow, null, CancellationToken.None);
+            Assert.AreEqual(ArchiveOrderEvidenceKind.Unresolved, receipt.EditableArchiveOrderEvidence?.Kind);
+            Assert.AreEqual(2, receipt.EditableArchiveInventory!.Length);
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"archiveOrderUnavailable\":true", "\"archiveOrderUnavailable\":false", StringComparison.Ordinal));
+            Assert.Throws<InvalidDataException>(() => VortexManagerContextStore.Read(path));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [TestMethod]
+    public void FailedRefreshIgnoresChangedBackupAndPreservesANewerLiveOrder()
+    {
+        AssertNode(WriteHarness("rollback", """
+for (const changed of [false, true]) {
+  const original = Buffer.from("\ufeffAlpha.archive\r\nBeta.archive\r\n");
+  const newer = Buffer.from("Beta.archive\n");
+  const setup = makeProfile(original);
+  const request = orderRequest(setup, id("b"), 3, ["Beta.archive", "Alpha.archive"], iso(60000));
+  const response = await bridge.applyOrderRequest(request, setup.context, new Date(0), { now: () => new Date(0), authorize: () => assert.equal(request.contextId, setup.context.contextId) });
+  await assert.rejects(bridge.completeOrder(response, setup.context, async () => {
+    fs.writeFileSync(response.backupPath, "changed backup");
+    if (changed) fs.writeFileSync(setup.orderPath, newer);
+    throw new Error("refresh failed");
+  }, () => assert.fail()), changed ? /newer change/ : /refresh failed/);
+  assert.deepEqual(fs.readFileSync(setup.orderPath), changed ? newer : original);
+}
+"""));
     }
 
     private static string WriteHarness(string name, string scenario)

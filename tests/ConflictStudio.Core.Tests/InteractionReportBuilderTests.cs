@@ -24,7 +24,7 @@ public sealed class InteractionReportBuilderTests
     }
 
     [TestMethod]
-    public void WrapperContinuationMarkersRemainInformation()
+    public void ConditionalBypassNeedsReviewWhileForwardingRemainsInformation()
     {
         ModSourceInventory inventory = new(
             [
@@ -35,7 +35,7 @@ public sealed class InteractionReportBuilderTests
         InteractionFinding[] findings = InteractionReportBuilder.Build(inventory);
 
         Assert.AreEqual(InteractionFindingKind.Informational, findings.Single(value => value.Target == "DamageSystem.ProcessHit()").Kind);
-        Assert.AreEqual(InteractionFindingKind.Informational, findings.Single(value => value.Target == "DamageSystem.ProcessValue()").Kind);
+        Assert.AreEqual(InteractionFindingKind.Review, findings.Single(value => value.Target == "DamageSystem.ProcessValue()").Kind);
     }
 
     [TestMethod]

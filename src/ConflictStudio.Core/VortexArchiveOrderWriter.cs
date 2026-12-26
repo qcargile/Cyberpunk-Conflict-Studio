@@ -4,7 +4,10 @@ using System.Text;
 
 namespace ConflictStudio.Core;
 
-public sealed record VortexOrderRequest(int SchemaVersion, string RequestId, string ContextId, string ProfileId, DateTimeOffset RequestedAtUtc, DateTimeOffset ExpiresAtUtc, string? ExpectedOrderSha256, ArchiveFingerprint[] Inventory, string[] ProposedOrder, bool RestorePrevious = false, string? RestoreBackupPath = null);
+public sealed record VortexOrderRequest(int SchemaVersion, string RequestId, string ContextId, string ProfileId, DateTimeOffset RequestedAtUtc, DateTimeOffset ExpiresAtUtc, string? ExpectedOrderSha256, ArchiveFingerprint[] Inventory, string[] ProposedOrder, bool RestorePrevious = false, string? RestoreBackupPath = null)
+{
+    public string? ExpectedRestoreSha256 { get; init; }
+}
 
 public sealed record VortexOrderResponse(int SchemaVersion, string RequestId, bool Applied, string Message, string? BackupPath, string? WrittenSha256, DateTimeOffset CompletedAtUtc, string? ContextId = null);
 
@@ -53,7 +56,8 @@ public sealed class VortexOrderBridgeStore
         if (!ownsMutex) throw new ArchiveOrderException("Another Conflict Studio instance is already waiting for Vortex to apply an archive order.");
         try
         {
-            if (request.SchemaVersion == 2) Write(_leasePath, new OrderLease(2, request.RequestId, DateTimeOffset.UtcNow + timeout));
+            bool usesLease = request.SchemaVersion is 2 or 3;
+            if (usesLease) Write(_leasePath, new OrderLease(2, request.RequestId, DateTimeOffset.UtcNow + timeout));
             WriteRequest(request);
             long lastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
             long sequence = 0;
@@ -63,7 +67,7 @@ public sealed class VortexOrderBridgeStore
                 VortexOrderResponse? response = TryReadResponse(request.RequestId);
                 if (response is not null) return response;
                 if (System.Diagnostics.Stopwatch.GetElapsedTime(lastProgress) >= timeout) break;
-                if (request.SchemaVersion == 2)
+                if (usesLease)
                 {
                     OrderProgress? progress = Read<OrderProgress>(_progressPath);
                     if (progress is { SchemaVersion: 2 } && progress.RequestId == request.RequestId && progress.Sequence > sequence)
@@ -146,13 +150,22 @@ public sealed class VortexArchiveOrderWriter : IArchiveOrderWriter
         if (_runningProcesses().Contains("Cyberpunk2077", StringComparer.OrdinalIgnoreCase)) throw new ArchiveOrderException("Archive order cannot be written while Cyberpunk2077 is running.");
         DateTimeOffset now = _clock().ToUniversalTime();
         string requestId = Guid.NewGuid().ToString("N");
-        VortexOrderRequest request = new(2, requestId, _context.ContextId, _context.ProfileId, now, now.AddSeconds(60), preview.Observation.OrderFileSha256, currentArchives.ToArray(), preview.ProposedOrder);
+        bool remove = preview.RemoveOverride;
+        if (remove && (preview.Observation.OrderFileSha256 is null || !preview.ProposedOrder.SequenceEqual(currentArchives.Select(value => value.Name).Order(StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase)))
+            throw new ArchiveOrderException("Preview the current Vortex archive list and its default filename order before removing it.");
+        VortexOrderRequest request = new(3, requestId, _context.ContextId, _context.ProfileId, now, now.AddSeconds(60), preview.Observation.OrderFileSha256, currentArchives.ToArray(), remove ? [] : preview.ProposedOrder, remove);
         VortexOrderResponse response = _exchange(request);
         if (response.SchemaVersion != 2) throw new ArchiveOrderException("Update the Conflict Studio Vortex extension and restart Vortex before applying an archive order.");
-        if (!string.Equals(response.RequestId, requestId, StringComparison.Ordinal) || !response.Applied || response.WrittenSha256 is null) throw new ArchiveOrderException(string.IsNullOrWhiteSpace(response.Message) ? "Vortex rejected the archive order." : response.Message);
+        if (!string.Equals(response.RequestId, requestId, StringComparison.Ordinal) || !response.Applied) throw new ArchiveOrderException(string.IsNullOrWhiteSpace(response.Message) ? "Vortex rejected the archive order." : response.Message);
+        if ((response.WrittenSha256 is null) != remove || remove && string.IsNullOrWhiteSpace(response.BackupPath))
+            throw new ArchiveOrderException("Vortex did not verify the requested archive order and recovery state. Scan again.");
         _inventory = currentArchives.ToArray();
         if (response.ContextId is not null) _context = _context with { ContextId = response.ContextId };
-        return new ArchiveOrderApplyResult(response.BackupPath, true, preview.Observation.OrderFileSha256 is not null, response.WrittenSha256);
+        return new ArchiveOrderApplyResult(response.BackupPath, true, preview.Observation.OrderFileSha256 is not null, response.WrittenSha256 ?? string.Empty)
+        {
+            RemovedOverride = remove,
+            BackupSha256 = preview.Observation.OrderFileSha256
+        };
     }
 
     public void RestorePrevious(ArchiveOrderApplyResult result, string targetPath)
@@ -163,10 +176,17 @@ public sealed class VortexArchiveOrderWriter : IArchiveOrderWriter
         if (_inventory is null) throw new ArchiveOrderException("There is no Vortex archive order change to undo.");
         string requestId = Guid.NewGuid().ToString("N");
         DateTimeOffset now = _clock().ToUniversalTime();
-        VortexOrderRequest request = new(2, requestId, _context.ContextId, _context.ProfileId, now, now.AddSeconds(60), result.WrittenSha256, _inventory, [], true, result.BackupPath);
+        if (result.TargetPreviouslyExisted && string.IsNullOrWhiteSpace(result.BackupPath))
+            throw new ArchiveOrderException("The previous Vortex archive list has no verified backup. Scan again before making changes.");
+        VortexOrderRequest request = new(3, requestId, _context.ContextId, _context.ProfileId, now, now.AddSeconds(60), result.RemovedOverride ? null : result.WrittenSha256, _inventory, [], true, result.BackupPath)
+        {
+            ExpectedRestoreSha256 = result.BackupSha256
+        };
         VortexOrderResponse response = _exchange(request);
         if (response.SchemaVersion != 2) throw new ArchiveOrderException("Update the Conflict Studio Vortex extension and restart Vortex before restoring an archive order.");
         if (!string.Equals(response.RequestId, requestId, StringComparison.Ordinal) || !response.Applied) throw new ArchiveOrderException(string.IsNullOrWhiteSpace(response.Message) ? "Vortex rejected the archive order restore." : response.Message);
+        if (!string.Equals(response.WrittenSha256, result.BackupSha256, StringComparison.OrdinalIgnoreCase))
+            throw new ArchiveOrderException("The restored Vortex archive list does not match the original scan. Scan again before making changes.");
         _inventory = null;
     }
 

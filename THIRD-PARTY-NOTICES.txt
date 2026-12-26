@@ -1,4 +1,4 @@
-Cyberpunk Conflict Studio includes YamlDotNet 18.1.0.
+Cyberpunk Conflict Studio includes YamlDotNet 18.1.2.
 
 The self-contained package also includes the Microsoft .NET runtime. Its license and third-party notices ship as DOTNET-LICENSE.txt and DOTNET-THIRD-PARTY-NOTICES.txt.
 

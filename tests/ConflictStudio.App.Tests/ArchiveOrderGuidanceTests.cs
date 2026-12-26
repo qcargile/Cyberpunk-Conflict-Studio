@@ -7,13 +7,13 @@ namespace ConflictStudio.App.Tests;
 public sealed class ArchiveOrderGuidanceTests
 {
     [TestMethod]
-    [DataRow(ArchiveOrderProblemLane.Legacy, "Show repair steps", "Add every named active archive once to the legacy load order, then re-check conflicts.")]
+    [DataRow(ArchiveOrderProblemLane.Legacy, "Show repair steps", "Restore access to modlist.txt.")]
     [DataRow(ArchiveOrderProblemLane.Redmod, "Show REDmod deployment steps", "Re-deploy REDmods from this active MO2 profile, then re-check conflicts.")]
-    [DataRow(ArchiveOrderProblemLane.Combined, "Show repair steps", "Repair the named legacy archive-order entries and re-deploy REDmods, then re-check conflicts.")]
+    [DataRow(ArchiveOrderProblemLane.Combined, "Show repair steps", "Restore access to modlist.txt. Re-deploy REDmods from this active MO2 profile, then re-check conflicts.")]
     [DataRow(ArchiveOrderProblemLane.None, "Show scan details", "Run the profile scan again. If this remains, copy the support report.")]
     public void ActionLabelNamesTheBlockingOwner(ArchiveOrderProblemLane lane, string expectedLabel, string expectedInstruction)
     {
-        ArchiveOrderEvidence evidence = new(ArchiveOrderEvidenceKind.Unresolved, null, null, "blocked") { ProblemLane = lane };
+        ArchiveOrderEvidence evidence = new(ArchiveOrderEvidenceKind.Unresolved, null, null, "Restore access to modlist.txt.") { ProblemLane = lane };
 
         Assert.AreEqual(expectedLabel, ArchiveOrderGuidance.ActionLabel(evidence));
         Assert.AreEqual(expectedInstruction, ArchiveOrderGuidance.Instruction(evidence));
@@ -34,7 +34,7 @@ public sealed class ArchiveOrderGuidanceTests
 
         Assert.AreEqual("Show repair steps", ArchiveOrderGuidance.ActionLabel(evidence));
         Assert.AreEqual("Archive winners are blocked by two order problems", ArchiveOrderGuidance.BlockedTitle(evidence));
-        Assert.AreEqual("Repair the named legacy archive-order entries, deploy the active Vortex profile, then re-check conflicts.", ArchiveOrderGuidance.Instruction(evidence, ModManagerKind.Vortex));
+        Assert.AreEqual("A legacy order entry is missing. For REDmods, deploy the active Vortex profile, then re-check conflicts.", ArchiveOrderGuidance.Instruction(evidence, ModManagerKind.Vortex));
     }
 
     [TestMethod]
@@ -97,7 +97,7 @@ public sealed class ArchiveOrderGuidanceTests
 
         Assert.AreEqual("Show scan details", ArchiveOrderGuidance.ActionLabel(evidence));
         Assert.AreEqual("Archive scan input is incomplete", ArchiveOrderGuidance.BlockedTitle(evidence));
-        Assert.AreEqual("Fix the named unreadable or missing archive input, then re-check conflicts.", ArchiveOrderGuidance.Instruction(evidence, ModManagerKind.Vortex));
+        Assert.AreEqual("Fix the named unreadable or missing archive input, then rescan.", ArchiveOrderGuidance.Instruction(evidence, ModManagerKind.Vortex));
     }
 
     [TestMethod]

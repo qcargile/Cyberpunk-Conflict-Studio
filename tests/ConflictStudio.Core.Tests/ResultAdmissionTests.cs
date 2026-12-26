@@ -31,16 +31,45 @@ public sealed class ResultAdmissionTests
 
     [TestMethod]
     [DataRow("if enabled { return 1; } return wrappedMethod();")]
+    [DataRow("if enabled { return 1; } switch mode { case 1: break; } return wrappedMethod();")]
+    [DataRow("if false { return 0; } if enabled { return 1; } return wrappedMethod();")]
+    [DataRow("if enabled { Log(); } wrappedMethod(); return wrappedMethod();")]
+    [DataRow("if flag { return wrappedMethod(); }; wrappedMethod(); return wrappedMethod();")]
+    [DataRow("if false { return 1; } wrappedMethod(); return wrappedMethod();")]
     [DataRow("return 1;")]
-    public void WrapperContinuationAloneDoesNotEstablishAConflict(string body)
+    [DataRow("wrappedMethod(); return wrappedMethod();")]
+    public void WrapperThatCanSkipOrRepeatAnotherImplementationNeedsReview(string body)
     {
         ProfileScanReceipt receipt = Receipt(new([
             new("Alpha", "a.reds", $"@wrapMethod(PlayerPuppet)\npublic func Value() -> Int32 {{ {body} }}"),
             new("Beta", "b.reds", "@wrapMethod(PlayerPuppet)\npublic func Value() -> Int32 { return wrappedMethod(); }")], [], [], []));
 
         Assert.HasCount(2, receipt.RedScriptFlows);
-        Assert.IsTrue(receipt.InteractionFindings.All(value => value.Kind == InteractionFindingKind.Informational));
-        Assert.IsEmpty(ConflictWorkQueueBuilder.Build(receipt, []));
+        Assert.AreEqual(InteractionFindingKind.Review, receipt.InteractionFindings.Single().Kind);
+        ConflictWorkItem item = ConflictWorkQueueBuilder.Build(receipt, []).Single();
+        Assert.AreEqual(EvidenceClassification.Review, item.Classification);
+        StringAssert.Contains(item.Summary, "a.reds:2");
+        StringAssert.Contains(item.Summary, "b.reds:2");
+        Assert.AreEqual(item.Target, SupportCapsuleBuilder.Build(receipt, []).WorkQueue.Single().Target);
+    }
+
+    [TestMethod]
+    [DataRow("return wrappedMethod();", false)]
+    [DataRow("return wrappedMethod() + 1;", true)]
+    [DataRow("if flag { return wrappedMethod(); } return wrappedMethod();", false)]
+    [DataRow("if false { return 1; } return wrappedMethod();", false)]
+    [DataRow("wrappedMethod(); return 1; wrappedMethod();", false)]
+    [DataRow("let result = wrappedMethod(); if flag { return result; } return result;", false)]
+    [DataRow("if flag { return wrappedMethod(); } else { return wrappedMethod(); }", false)]
+    [DataRow("return flag ? wrappedMethod() : wrappedMethod();", false)]
+    [DataRow("switch mode { case 1: return wrappedMethod(); default: return wrappedMethod(); }", false)]
+    public void ReturnChangesNeedACompetingTransform(string body, bool review)
+    {
+        ProfileScanReceipt receipt = Receipt(new([
+            new("Alpha", "a.reds", $"@wrapMethod(PlayerPuppet)\npublic func Value() -> Int32 {{ {body} }}"),
+            new("Beta", "b.reds", "@wrapMethod(PlayerPuppet)\npublic func Value() -> Int32 { return wrappedMethod() * 2; }")], [], [], []));
+
+        Assert.AreEqual(review ? 1 : 0, ConflictWorkQueueBuilder.Build(receipt, []).Length);
     }
 
     [TestMethod]
