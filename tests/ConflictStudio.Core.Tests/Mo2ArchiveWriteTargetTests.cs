@@ -111,7 +111,9 @@ public sealed class Mo2ArchiveWriteTargetTests
     }
 
     [TestMethod]
-    public void VortexTargetBlocksApplyUntilDeploymentIsCurrent()
+    [DataRow(true, "Deploy the active Vortex profile")]
+    [DataRow(false, "incomplete deployment inventory")]
+    public void VortexTargetBlocksApplyUntilDeploymentIsCurrent(bool inventoryComplete, string expectedReason)
     {
         string root = Path.Combine(Path.GetTempPath(), "conflict-studio-vortex-pending-target-" + Guid.NewGuid().ToString("N"));
         try
@@ -120,12 +122,12 @@ public sealed class Mo2ArchiveWriteTargetTests
             string staging = Path.Combine(root, "staging");
             Directory.CreateDirectory(game);
             Directory.CreateDirectory(staging);
-            VortexManagerContext context = new(1, new string('a', 64), DateTimeOffset.UtcNow, "profile", "Standard", game, staging, false, [], [], [], null);
+            VortexManagerContext context = new(1, new string('a', 64), DateTimeOffset.UtcNow, "profile", "Standard", game, staging, false, [], [], [], null, DeploymentInventoryComplete: inventoryComplete);
 
             Mo2ArchiveWriteTarget target = VortexArchiveWriteTargetResolver.Resolve(Path.Combine(root, "context.json"), context);
 
             Assert.IsNotNull(target.WriteBlockedReason);
-            StringAssert.Contains(target.WriteBlockedReason, "Deploy");
+            StringAssert.Contains(target.WriteBlockedReason, expectedReason);
         }
         finally
         {

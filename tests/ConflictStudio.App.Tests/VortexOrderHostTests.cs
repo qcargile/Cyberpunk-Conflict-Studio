@@ -56,6 +56,10 @@ const sandbox = {
 vm.runInNewContext(fs.readFileSync(source, "utf8"), sandbox);
 sandbox.module.exports({ once: callback => callback(), api: { getState: () => state, store: { dispatch() {} }, events: { on() {} }, onAsync() {}, showErrorNotification: (...args) => errors.push(args) } });
 function write(name, value) { fs.writeFileSync(path.join(bridgeRoot, name), JSON.stringify(value)); }
+function requestWindow() {
+  const now = Date.now();
+  return { requestedAtUtc: new Date(now).toISOString(), expiresAtUtc: new Date(now + 60000).toISOString() };
+}
 function read(name) { try { return JSON.parse(fs.readFileSync(path.join(bridgeRoot, name), "utf8")); } catch { return null; } }
 async function response(name, requestId) {
   const until = Date.now() + 5000;
@@ -68,19 +72,19 @@ async function response(name, requestId) {
 }
 (async () => {
   const contextId = "a".repeat(32);
-  write("context-request.json", { schemaVersion: 1, requestId: contextId, requestedAtUtc: new Date().toISOString(), expiresAtUtc: new Date(Date.now() + 60000).toISOString() });
+  write("context-request.json", { schemaVersion: 1, requestId: contextId, ...requestWindow() });
   listener();
   assert.equal((await response("context-response.json", contextId)).refreshed, true);
   for (const [requestId, proposedOrder, cancelAfterCommit] of [["b".repeat(32), ["Beta.archive", "Alpha.archive"], false], ["c".repeat(32), ["Alpha.archive", "Beta.archive"], true]]) {
     const context = read("context.json");
-    const request = { schemaVersion: 2, requestId, contextId: context.contextId, profileId: profile.id, requestedAtUtc: new Date().toISOString(), expiresAtUtc: new Date(Date.now() + 60000).toISOString(), expectedOrderSha256: bridge.sha(fs.readFileSync(orderPath)), inventory: bridge.archiveInventory(archiveRoot), proposedOrder };
+    const request = { schemaVersion: 2, requestId, contextId: context.contextId, profileId: profile.id, ...requestWindow(), expectedOrderSha256: bridge.sha(fs.readFileSync(orderPath)), inventory: bridge.archiveInventory(archiveRoot), proposedOrder };
     write("order-lease.json", { schemaVersion: 2, requestId, expiresAtUtc: request.expiresAtUtc });
     write("order-request.json", request);
     revoke = cancelAfterCommit;
     listener();
     const result = await response("order-response.json", requestId);
     assert.equal(result.schemaVersion, 2);
-    assert.equal(result.applied, !cancelAfterCommit);
+    assert.equal(result.applied, !cancelAfterCommit, result.message);
     if (cancelAfterCommit) assert.match(result.message, /no longer waiting/);
     assert.equal(fs.readFileSync(orderPath, "utf8"), reordered);
     assert.equal(read("order-progress.json").requestId, requestId);
